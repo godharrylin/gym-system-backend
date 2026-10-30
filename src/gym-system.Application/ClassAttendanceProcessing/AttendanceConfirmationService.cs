@@ -58,6 +58,21 @@ public sealed class AttendanceConfirmationService(IClassAttendanceRepository att
             }
             return new("Skipped", row?.AttendanceSn, "NOT_PRESENT_AT_CUTOFF", "原截止時未以學生身分在館。");
         }
+        if (presence.EntryAt is null)
+            return await Review(row, "ATTENDANCE_ENTRY_NOT_FOUND", "截止時在館內，但找不到可採認的成功進場時間。", now, ct);
+        if (presence.EntrySource is not ("Device" or "Manual") || presence.EntrySn is null)
+            return await Review(row, "ATTENDANCE_ENTRY_EVIDENCE_MISSING", "截止時的進場缺少可追溯的證據流水號。", now, ct);
+        // A may start after a student has already left. Preserve the cutoff attendance fact,
+        // while reflecting the last successful event within this class's tracking window.
+        var laterEvents = history.Where(x => x.AffectsPresence && x.Outcome == "Succeeded"
+            && (x.Direction == 2 || (x.Direction == 1 && x.AdmissionKind == "Return"
+                && x.AttendanceSn == row?.AttendanceSn))
+            && x.RespondedAt > course.CutoffAt && x.RespondedAt <= course.ReturnUntil
+            && x.RespondedAt <= now).OrderBy(x => x.RespondedAt).ToArray();
+        if (laterEvents.GroupBy(x => x.RespondedAt).Any(x => x.Count() > 1))
+            return await Review(row, "GATE_EVENTS_SAME_TIME", "課後進出事件時間相同，無法確定該堂最後離場狀態。", now, ct);
+        var lastExitAt = laterEvents.LastOrDefault() is { Direction: 2 } lastExit ? lastExit.RespondedAt : null;
+        var attendanceStatus = lastExitAt is null ? "CheckIn" : "CheckOut";
         var activeRoles = (await roles.GetActiveRolesAsync(item.UserId, ct)).Where(x => x.IsActive).Select(x => x.RoleCode).ToArray();
         if (!activeRoles.Contains(UserRoleCode.Student) || activeRoles.Any(x => x is UserRoleCode.Admin or UserRoleCode.Staff or UserRoleCode.Instructor))
             return await Review(row, "STUDENT_ROLE_CHANGED", "入館後角色狀態已改變，須核對當時身分。", now, ct);
@@ -94,8 +109,10 @@ public sealed class AttendanceConfirmationService(IClassAttendanceRepository att
         }
         if (ticket?.UsableAt(course.CutoffAt) != true)
         {
-            row = await attendance.UpdateAttendanceAsync(row, row with { Status = "CheckIn", Eligibility = "Ineligible",
-                PassId = null, UpdatedAt = now, Remark = "留館事實：截止時無可用票券；不欠堂、不補結算、不授予回場。" }, ct);
+            row = await attendance.UpdateAttendanceAsync(row, row with { Status = attendanceStatus, Eligibility = "Ineligible",
+                PassId = null, CheckInAt = presence.EntryAt, CheckOutAt = lastExitAt,
+                CheckInEvidenceSource = presence.EntrySource, CheckInEvidenceSn = presence.EntrySn, UpdatedAt = now,
+                Remark = "留館事實：截止時無可用票券；不欠堂、不補結算、不授予回場。" }, ct);
             return new("Completed", row.AttendanceSn, "ATTENDANCE_INELIGIBLE", "保留留館事實，不扣負數、不補結算。");
         }
         if (ticket.Type == "PACK")
@@ -104,17 +121,21 @@ public sealed class AttendanceConfirmationService(IClassAttendanceRepository att
             if (ticket.CreditsRemaining - held < (live is null ? 1 : 0))
             {
                 if (live is not null) return await Review(row, "RESERVED_CAPACITY_CHANGED", "既有占用額度被改動，保留待確認。", now, ct);
-                row = await attendance.UpdateAttendanceAsync(row, row with { Status = "CheckIn", Eligibility = "Ineligible",
-                    PassId = ticket.PassId, UpdatedAt = now, Remark = "留館但額度不足，不欠堂、不補結算。" }, ct);
+                row = await attendance.UpdateAttendanceAsync(row, row with { Status = attendanceStatus, Eligibility = "Ineligible",
+                    PassId = ticket.PassId, CheckInAt = presence.EntryAt, CheckOutAt = lastExitAt,
+                    CheckInEvidenceSource = presence.EntrySource, CheckInEvidenceSn = presence.EntrySn, UpdatedAt = now,
+                    Remark = "留館但額度不足，不欠堂、不補結算。" }, ct);
                 return new("Completed", row.AttendanceSn, "ATTENDANCE_INELIGIBLE", "額度不足留館，不授予回場。");
             }
             if (live is null)
                 live = (await credits.ReserveAsync(item.UserId, row.AttendanceSn, ticket.PassSn,
-                    $"A:{item.ItemSn}:{ticket.PassSn}", now, processingItemSn: item.ItemSn, ct: ct)).Reservation;
+                    $"A:{item.ItemSn}:{ticket.PassSn}", now,
+                    CreditReservationSource.ClassWorkItem, CreditReservationSource.NumberKey(item.ItemSn), ct: ct)).Reservation;
             await credits.FixAsync(item.UserId, live.ReservationSn!.Value, now, ct);
         }
-        row = await attendance.UpdateAttendanceAsync(row, row with { Status = "CheckIn", Eligibility = "Eligible",
-            PassId = ticket.PassId, UpdatedAt = now }, ct);
+        row = await attendance.UpdateAttendanceAsync(row, row with { Status = attendanceStatus, Eligibility = "Eligible",
+            PassId = ticket.PassId, CheckInAt = presence.EntryAt, CheckOutAt = lastExitAt,
+            CheckInEvidenceSource = presence.EntrySource, CheckInEvidenceSn = presence.EntrySn, UpdatedAt = now }, ct);
         return new("Completed", row.AttendanceSn, "ATTENDANCE_CONFIRMED", "依原截止歷史確認出席並固定使用票券。");
     }
 

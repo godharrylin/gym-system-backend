@@ -10,7 +10,7 @@ internal sealed class SqlCreditReservationRepository(ISqlSession session) : ICre
         reservation_sn AS ReservationSn, attendance_sn AS AttendanceSn, pass_sn AS PassSn,
         reserved_credits AS ReservedCredits, reservation_state AS State,
         review_from_state AS ReviewFromState, idempotency_key AS IdempotencyKey,
-        gate_request_id AS GateRequestId, processing_item_sn AS ProcessingItemSn,
+        source_type AS SourceType, source_key AS SourceKey,
         previous_reservation_sn AS PreviousReservationSn, usage_sn AS UsageSn,
         created_at AS CreatedAt, fixed_at AS FixedAt, released_at AS ReleasedAt,
         consumed_at AS ConsumedAt, updated_at AS UpdatedAt,
@@ -87,11 +87,11 @@ internal sealed class SqlCreditReservationRepository(ISqlSession session) : ICre
         var id = await session.Connection.ExecuteScalarAsync<long>(Command("""
             INSERT dbo.sdt_ticket_credit_reservation
                 (attendance_sn, pass_sn, reserved_credits, reservation_state, review_from_state,
-                 idempotency_key, gate_request_id, processing_item_sn, previous_reservation_sn, usage_sn,
+                 idempotency_key, source_type, source_key, previous_reservation_sn, usage_sn,
                  created_at, fixed_at, released_at, consumed_at, updated_at, reason_code, reason_message)
             OUTPUT inserted.reservation_sn
             VALUES (@AttendanceSn, @PassSn, @ReservedCredits, 'Reserved', NULL,
-                    @IdempotencyKey, @GateRequestId, @ProcessingItemSn, @PreviousReservationSn, NULL,
+                    @IdempotencyKey, @SourceType, @SourceKey, @PreviousReservationSn, NULL,
                     @CreatedAt, NULL, NULL, NULL, @UpdatedAt, @ReasonCode, @ReasonMessage);
             """, data, ct));
         // Identity-dependent self-reference check must occur before the caller commits.
@@ -152,8 +152,9 @@ internal sealed class SqlCreditReservationRepository(ISqlSession session) : ICre
             WHERE a.sdt_att_record_sn = @AttendanceSn AND p.pass_sn = @PassSn;
             """, data, ct));
         if (owner is null) throw new InvalidOperationException("Attendance and pass owner do not match.");
-        if (data.GateRequestId is Guid request)
+        if (data.SourceType == CreditReservationSource.GateRequest)
         {
+            var request = Guid.ParseExact(data.SourceKey, "D");
             var exists = await session.Connection.ExecuteScalarAsync<bool>(Command("""
                 SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM dbo.device_record
                     WHERE request_id = @request AND usr_id = @owner AND direction = 1)
@@ -161,8 +162,9 @@ internal sealed class SqlCreditReservationRepository(ISqlSession session) : ICre
                 """, new { request, owner }, ct));
             if (!exists) throw new InvalidOperationException("Reservation gate source is missing or belongs to another user.");
         }
-        if (data.ProcessingItemSn is long item)
+        else if (data.SourceType == CreditReservationSource.ClassWorkItem)
         {
+            var item = long.Parse(data.SourceKey, System.Globalization.CultureInfo.InvariantCulture);
             var exists = await session.Connection.ExecuteScalarAsync<bool>(Command("""
                 SELECT CAST(CASE WHEN EXISTS (
                     SELECT 1 FROM dbo.class_processing_item i
@@ -173,6 +175,18 @@ internal sealed class SqlCreditReservationRepository(ISqlSession session) : ICre
                 ) THEN 1 ELSE 0 END AS bit);
                 """, new { item, owner, data.AttendanceSn }, ct));
             if (!exists) throw new InvalidOperationException("Reservation processing source is missing or inconsistent.");
+        }
+        else if (data.SourceType == CreditReservationSource.ManualPresence)
+        {
+            var correctionSn = long.Parse(data.SourceKey, System.Globalization.CultureInfo.InvariantCulture);
+            var exists = await session.Connection.ExecuteScalarAsync<bool>(Command("""
+                SELECT CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM dbo.sdt_presence_correction_log c
+                    WHERE c.correction_sn = @correctionSn AND c.user_id = @owner
+                      AND c.attendance_sn = @AttendanceSn AND c.after_presence = 'Inside'
+                ) THEN 1 ELSE 0 END AS bit);
+                """, new { correctionSn, owner, data.AttendanceSn }, ct));
+            if (!exists) throw new InvalidOperationException("Reservation manual presence source is missing or inconsistent.");
         }
         if (data.PreviousReservationSn is long previousId)
         {
@@ -202,8 +216,8 @@ internal sealed class SqlCreditReservationRepository(ISqlSession session) : ICre
         public string State { get; set; } = "";
         public string? ReviewFromState { get; set; }
         public string IdempotencyKey { get; set; } = "";
-        public Guid? GateRequestId { get; set; }
-        public long? ProcessingItemSn { get; set; }
+        public string SourceType { get; set; } = "";
+        public string SourceKey { get; set; } = "";
         public long? PreviousReservationSn { get; set; }
         public int? UsageSn { get; set; }
         public DateTime CreatedAt { get; set; }
@@ -222,7 +236,7 @@ internal sealed class SqlCreditReservationRepository(ISqlSession session) : ICre
         public CreditReservation ToEntity() => CreditReservation.Rehydrate(new(
             ReservationSn, AttendanceSn, PassSn, ReservedCredits, Parse(State),
             ReviewFromState is null ? null : Parse(ReviewFromState), IdempotencyKey,
-            GateRequestId, ProcessingItemSn, PreviousReservationSn, UsageSn, CreatedAt,
+            SourceType, SourceKey, PreviousReservationSn, UsageSn, CreatedAt,
             FixedAt, ReleasedAt, ConsumedAt, UpdatedAt, ReasonCode, ReasonMessage));
     }
 }

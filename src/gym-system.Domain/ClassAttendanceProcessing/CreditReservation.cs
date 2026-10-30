@@ -17,8 +17,8 @@ public sealed record CreditReservation
     public CreditReservationState State { get; private init; }
     public CreditReservationState? ReviewFromState { get; private init; }
     public string IdempotencyKey { get; private init; } = string.Empty;
-    public Guid? GateRequestId { get; private init; }
-    public long? ProcessingItemSn { get; private init; }
+    public string SourceType { get; private init; } = string.Empty;
+    public string SourceKey { get; private init; } = string.Empty;
     public long? PreviousReservationSn { get; private init; }
     public int? UsageSn { get; private init; }
     public DateTime CreatedAt { get; private init; }
@@ -32,13 +32,13 @@ public sealed record CreditReservation
         or CreditReservationState.Fixed or CreditReservationState.NeedsReview;
 
     public static CreditReservation Reserve(int attendanceSn, int passSn, string idempotencyKey,
-        DateTime createdAt, Guid? gateRequestId = null, long? processingItemSn = null,
+        DateTime createdAt, string sourceType, string sourceKey,
         long? previousReservationSn = null)
     {
         return new CreditReservation
         {
             AttendanceSn = attendanceSn, PassSn = passSn, IdempotencyKey = idempotencyKey,
-            GateRequestId = gateRequestId, ProcessingItemSn = processingItemSn,
+            SourceType = sourceType, SourceKey = sourceKey,
             PreviousReservationSn = previousReservationSn, State = CreditReservationState.Reserved,
             CreatedAt = createdAt, UpdatedAt = createdAt
         }.Validated();
@@ -89,8 +89,8 @@ public sealed record CreditReservation
     }
 
     public CreditReservationData ToData() => new(ReservationSn, AttendanceSn, PassSn,
-        ReservedCredits, State, ReviewFromState, IdempotencyKey, GateRequestId,
-        ProcessingItemSn, PreviousReservationSn, UsageSn, CreatedAt, FixedAt,
+        ReservedCredits, State, ReviewFromState, IdempotencyKey, SourceType,
+        SourceKey, PreviousReservationSn, UsageSn, CreatedAt, FixedAt,
         ReleasedAt, ConsumedAt, UpdatedAt, ReasonCode, ReasonMessage);
 
     // Reject invalid stored/imported data rather than allowing it into business processing.
@@ -104,8 +104,8 @@ public sealed record CreditReservation
         {
             ReservationSn = data.ReservationSn, AttendanceSn = data.AttendanceSn,
             PassSn = data.PassSn, State = data.State, ReviewFromState = data.ReviewFromState,
-            IdempotencyKey = data.IdempotencyKey, GateRequestId = data.GateRequestId,
-            ProcessingItemSn = data.ProcessingItemSn, PreviousReservationSn = data.PreviousReservationSn,
+            IdempotencyKey = data.IdempotencyKey, SourceType = data.SourceType,
+            SourceKey = data.SourceKey, PreviousReservationSn = data.PreviousReservationSn,
             UsageSn = data.UsageSn, CreatedAt = data.CreatedAt, FixedAt = data.FixedAt,
             ReleasedAt = data.ReleasedAt, ConsumedAt = data.ConsumedAt, UpdatedAt = data.UpdatedAt,
             ReasonCode = data.ReasonCode, ReasonMessage = data.ReasonMessage

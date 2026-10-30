@@ -42,7 +42,8 @@ public sealed class CreditReservationServiceTests
         var f = new Fixture();
         await f.Reserve();
         await Assert.ThrowsAsync<InvalidOperationException>(() => f.Service.ReserveAsync(
-            "student", 10, 20, "key", Now, Guid.NewGuid()));
+            "student", 10, 20, "key", Now, CreditReservationSource.GateRequest,
+            CreditReservationSource.GateKey(Guid.NewGuid())));
     }
 
     [Fact]
@@ -56,7 +57,8 @@ public sealed class CreditReservationServiceTests
         Assert.False(replay.Created);
         Assert.Equal(CreditReservationState.Released, replay.Reservation.State);
         var returned = await f.Service.ReserveAsync("student", 10, 20, "return", Now.AddMinutes(2),
-            Guid.NewGuid(), previousReservationSn: first.Reservation.ReservationSn);
+            CreditReservationSource.GateRequest, CreditReservationSource.GateKey(Guid.NewGuid()),
+            previousReservationSn: first.Reservation.ReservationSn);
         Assert.True(returned.Created);
         Assert.Equal(2, f.Rows.Count);
         Assert.Single(f.Rows.Values.Where(x => x.HoldsCredit));
@@ -71,7 +73,8 @@ public sealed class CreditReservationServiceTests
     public async Task CapacityCountsOnlyLiveHolds(CreditReservationState state, bool allowed)
     {
         var f = new Fixture();
-        var hold = CreditReservation.Reserve(11, 20, "other", Now, Request);
+        var hold = CreditReservation.Reserve(11, 20, "other", Now,
+            CreditReservationSource.GateRequest, CreditReservationSource.GateKey(Request));
         hold = state switch
         {
             CreditReservationState.Fixed => hold.Fix(Now),
@@ -90,7 +93,8 @@ public sealed class CreditReservationServiceTests
     {
         var f = new Fixture();
         f.Pass = f.Pass with { CreditsRemaining = 10 };
-        f.Seed(CreditReservation.Reserve(10, 20, "consumed", Now, Request).Fix(Now).Consume(Now, 30));
+        f.Seed(CreditReservation.Reserve(10, 20, "consumed", Now,
+            CreditReservationSource.GateRequest, CreditReservationSource.GateKey(Request)).Fix(Now).Consume(Now, 30));
         await Assert.ThrowsAsync<InvalidOperationException>(() => f.Reserve());
     }
 
@@ -128,9 +132,11 @@ public sealed class CreditReservationServiceTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => f.Reserve());
         f.AttendanceMatches = true;
         await Assert.ThrowsAsync<InvalidOperationException>(() => f.Service.ReserveAsync(
-            "someone-else", 10, 20, "key", Now, Request));
+            "someone-else", 10, 20, "key", Now,
+            CreditReservationSource.GateRequest, CreditReservationSource.GateKey(Request)));
         await Assert.ThrowsAsync<InvalidOperationException>(() => f.Service.ReserveAsync(
-            "student", 10, 20, "key", Now, Request, previousReservationSn: 999));
+            "student", 10, 20, "key", Now,
+            CreditReservationSource.GateRequest, CreditReservationSource.GateKey(Request), previousReservationSn: 999));
         Assert.Empty(f.Rows);
     }
 
@@ -169,7 +175,8 @@ public sealed class CreditReservationServiceTests
             Now.Date, Now.Date, "PACK_10");
         public bool AttendanceMatches { get; set; } = true;
         public CreditReservationService Service => new(this, this);
-        public Task<ReserveCreditResult> Reserve(string key = "key") => Service.ReserveAsync("student", 10, 20, key, Now, Request);
+        public Task<ReserveCreditResult> Reserve(string key = "key") => Service.ReserveAsync("student", 10, 20, key, Now,
+            CreditReservationSource.GateRequest, CreditReservationSource.GateKey(Request));
         public CreditReservation Seed(CreditReservation value)
         {
             var saved = CreditReservation.Rehydrate(value.ToData() with { ReservationSn = Rows.Count + 1L });

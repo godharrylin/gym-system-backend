@@ -2,10 +2,26 @@ using gym_system.Domain.ClassAttendanceProcessing;
 
 namespace gym_system.Application.ClassAttendanceProcessing;
 
-public sealed record ClassPresence(bool Known, bool Inside, bool Student, string? Reason = null);
+public sealed record ClassPresence(bool Known, bool Inside, bool Student, string? Reason = null,
+    DateTime? EntryAt = null, string? EntrySource = null, long? EntrySn = null);
+public enum CurrentPresenceState { Outside, Inside, CrossDay, NeedsReview }
+public sealed record CurrentPresence(CurrentPresenceState State, string? Reason = null);
 
 public static class ClassPresenceHistory
 {
+    // todayEvents contains only events whose request or response belongs to the Taiwan calendar day.
+    public static CurrentPresence CurrentAt(IReadOnlyList<ClassGateEvent> todayEvents,
+        DateTime at, bool priorUnclosedEntry)
+    {
+        var today = At(todayEvents, at);
+        if (!today.Known) return new(CurrentPresenceState.NeedsReview, today.Reason);
+        if (today.Inside) return new(CurrentPresenceState.Inside);
+        if (todayEvents.Any(x => x.AffectsPresence && x.Outcome == "Succeeded"
+            && x.RespondedAt is DateTime response && response <= at))
+            return new(CurrentPresenceState.Outside);
+        return new(priorUnclosedEntry ? CurrentPresenceState.CrossDay : CurrentPresenceState.Outside);
+    }
+
     public static ClassPresence At(IReadOnlyList<ClassGateEvent> events, DateTime cutoff, Guid? excludeRequest = null)
     {
         var relevant = events.Where(x => x.RequestId != excludeRequest || excludeRequest is null)
@@ -26,6 +42,9 @@ public static class ClassPresenceHistory
             return new(false, false, false, "GATE_CUTOFF_PRECISION_CONFLICT");
         var last = successful.LastOrDefault();
         return last is null ? new(true, false, false)
-            : new(true, last.Direction == 1, last.Direction == 1 && last.IdentityKind == "Student");
+            : new(true, last.Direction == 1, last.Direction == 1 && last.IdentityKind == "Student",
+                EntryAt: last.Direction == 1 ? last.RespondedAt : null,
+                EntrySource: last.Direction == 1 ? last.EvidenceSource : null,
+                EntrySn: last.Direction == 1 ? last.EvidenceSn : null);
     }
 }

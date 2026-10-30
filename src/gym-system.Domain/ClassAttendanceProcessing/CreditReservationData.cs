@@ -9,8 +9,8 @@ public sealed record CreditReservationData(
     CreditReservationState State,
     CreditReservationState? ReviewFromState,
     string IdempotencyKey,
-    Guid? GateRequestId,
-    long? ProcessingItemSn,
+    string SourceType,
+    string SourceKey,
     long? PreviousReservationSn,
     int? UsageSn,
     DateTime CreatedAt,
@@ -32,9 +32,8 @@ public sealed record CreditReservationData(
         if (string.IsNullOrWhiteSpace(IdempotencyKey) || IdempotencyKey.Length > 160
             || IdempotencyKey.Any(c => c < 33 || c > 126))
             throw new ArgumentException("A stable printable ASCII operation key is required.");
-        if (GateRequestId is null && ProcessingItemSn is null)
-            throw new ArgumentException("A gate request or processing item is required.");
-        if (GateRequestId == Guid.Empty || ProcessingItemSn <= 0 || PreviousReservationSn <= 0
+        CreditReservationSource.Validate(SourceType, SourceKey);
+        if (PreviousReservationSn <= 0
             || (ReservationSn is not null && PreviousReservationSn == ReservationSn))
             throw new ArgumentException("Source and predecessor identifiers are invalid.");
 

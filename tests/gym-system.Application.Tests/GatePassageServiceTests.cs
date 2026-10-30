@@ -280,6 +280,11 @@ public sealed class GatePassageServiceTests
             Preparations++;
             return Task.FromResult(new ClassPreparation(Allowed, Allowed ? "TEST_READY" : "TEST_CLASS_DENIED", "Test preparation."));
         }
+        public Task<ClassPreparation> PrepareManualEntryAsync(long correctionSn, string user, CancellationToken ct)
+            => throw new NotSupportedException("Gate passage tests do not use manual presence corrections.");
+        public Task CompleteManualExitAsync(long correctionSn, string user, DateTime correctedAt, CancellationToken ct,
+            int? attendanceSn = null)
+            => throw new NotSupportedException("Gate passage tests do not use manual presence corrections.");
         public Task<ClassCompletion> CompleteAsync(Guid id, string user, GateDirection direction,
             string outcome, bool simulated, DateTime respondedAt, CancellationToken ct)
         {

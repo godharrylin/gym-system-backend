@@ -67,10 +67,15 @@ namespace gym_system.Infrastructures
             services.AddScoped<gym_system.Domain.ClassAttendanceProcessing.ICreditReservationRepository,
                 ClassAttendanceProcessing.SqlCreditReservationRepository>();
             services.AddScoped<gym_system.Application.ClassAttendanceProcessing.CreditReservationService>();
+            services.AddScoped<gym_system.Application.ClassAttendanceProcessing.ManualPresenceCorrectionService>();
+            services.AddScoped<gym_system.Application.ClassAttendanceProcessing.IManualPresenceCorrectionRepository,
+                ClassAttendanceProcessing.SqlManualPresenceCorrectionRepository>();
             services.AddScoped<IGateDeviceRepository, Devices.SqlGateDeviceRepository>();
             services.AddScoped<IGatePassageRepository, Devices.SqlGatePassageRepository>();
             services.AddScoped<gym_system.Application.MembersUseCase.Queries.GetStudentMemberList.IStudentMemberListQueryService,
                 gym_system.Infrastructures.Queries.Students.DapperStudentMemberListQueryService>();
+            services.AddScoped<gym_system.Application.MembersUseCase.Queries.IStudentAttendanceHistoryQuery,
+                gym_system.Infrastructures.Queries.Students.DapperStudentAttendanceHistoryQuery>();
             services.AddCommonInfrastructure();
             services.AddScoped<IUnitOfWork, SqlUnitOfWork>();
 

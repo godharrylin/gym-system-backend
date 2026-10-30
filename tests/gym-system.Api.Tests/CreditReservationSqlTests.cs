@@ -772,7 +772,8 @@ public sealed class CreditReservationSqlTests
         var error = await Assert.ThrowsAsync<SqlException>(() => f.Tickets.Transaction(sp =>
             sp.GetRequiredService<ICreditReservationRepository>().InsertAsync(
                 CreditReservation.Reserve(f.Contexts[0].Attendance, f.Pass.Sn, f.Tickets.Marker + ":duplicate",
-                    f.Now, processingItemSn: f.Contexts[0].Item), default)));
+                    f.Now, CreditReservationSource.ClassWorkItem,
+                    CreditReservationSource.NumberKey(f.Contexts[0].Item)), default)));
         Assert.Contains(error.Number, new[] { 2601, 2627 });
         Assert.Equal(1, await f.HoldCount());
     }
@@ -826,7 +827,8 @@ public sealed class CreditReservationSqlTests
             .ReleaseAsync(f.Student, first.ReservationSn!.Value, f.Now.AddMinutes(1), "EXIT", "Left before cutoff."));
         var returned = await f.Tickets.Transaction(sp => sp.GetRequiredService<CreditReservationService>()
             .ReserveAsync(f.Student, context.Attendance, f.Pass.Sn, f.Tickets.Marker + ":return", f.Now.AddMinutes(2),
-                processingItemSn: context.Item, previousReservationSn: first.ReservationSn));
+                CreditReservationSource.ClassWorkItem, CreditReservationSource.NumberKey(context.Item),
+                previousReservationSn: first.ReservationSn));
         await f.Tickets.Transaction(sp => sp.GetRequiredService<CreditReservationService>()
             .RequireReviewAsync(f.Student, returned.Reservation.ReservationSn!.Value,
                 f.Now.AddMinutes(3), "UNKNOWN", "Awaiting evidence."));
@@ -914,6 +916,54 @@ public sealed class CreditReservationSqlTests
 
     private sealed class ForcedRollback : Exception;
     private sealed record Context(int Session, int Attendance, long Job, long Item);
+
+    [SqlServerFact]
+    public async Task CrossDayEntryRequiresTodaysManualEvidenceBeforeAttendanceConfirmation()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        await f.AddGateEvent(1, f.Now.Date.AddDays(-1).AddHours(20));
+        using var scope = f.Tickets.Provider.CreateScope();
+        var corrections = scope.ServiceProvider.GetRequiredService<ManualPresenceCorrectionService>();
+        Assert.Equal(CurrentPresenceState.CrossDay, (await corrections.GetCurrentAsync(f.Student, default)).State);
+
+        var correctedAt = f.Now;
+        var correction = await corrections.CorrectAsync(Guid.NewGuid(), f.Student,
+            "Inside", "現場確認學生今日仍在館內", f.Tickets.Marker, default);
+        Assert.Equal("CrossDay", correction.BeforePresence);
+        Assert.Equal(f.Contexts[0].Attendance, correction.AttendanceSn);
+        Assert.Equal(CurrentPresenceState.Inside, (await corrections.GetCurrentAsync(f.Student, default)).State);
+        var hold = Assert.Single(await f.Holds());
+        Assert.Equal(CreditReservationSource.ManualPresence, hold.SourceType);
+        Assert.Equal(CreditReservationSource.NumberKey(correction.CorrectionSn), hold.SourceKey);
+
+        f.Tickets.Clock.Value = correctedAt.AddMinutes(6);
+        Assert.Equal("Completed", (await f.Confirm()).State);
+        var attendance = await f.Tickets.Transaction(sp => sp.GetRequiredService<IClassAttendanceRepository>()
+            .FindAttendanceAsync(f.Contexts[0].Attendance, default));
+        Assert.Equal("CheckIn", attendance!.Status);
+        Assert.Equal(correctedAt, attendance.CheckInAt);
+        Assert.Equal("Manual", attendance.CheckInEvidenceSource);
+        Assert.Equal(correction.CorrectionSn, attendance.CheckInEvidenceSn);
+    }
+
+    [SqlServerFact]
+    public async Task CrossDayOutsideCorrectionClearsCurrentStateWithoutFabricatingDeviceEvent()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        await f.AddGateEvent(1, f.Now.Date.AddDays(-1).AddHours(20));
+        using var scope = f.Tickets.Provider.CreateScope();
+        var corrections = scope.ServiceProvider.GetRequiredService<ManualPresenceCorrectionService>();
+        var correction = await corrections.CorrectAsync(Guid.NewGuid(), f.Student,
+            "Outside", "現場確認學生已不在館內", f.Tickets.Marker, default);
+        Assert.Equal("CrossDay", correction.BeforePresence);
+        Assert.Equal(CurrentPresenceState.Outside, (await corrections.GetCurrentAsync(f.Student, default)).State);
+        using var connection = f.Tickets.Open();
+        Assert.Equal(1, await connection.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM dbo.device_record WHERE usr_id=@Student AND device_id=@Marker",
+            new { f.Student, f.Tickets.Marker }));
+    }
 
     private sealed class Fixture : IAsyncDisposable
     {
@@ -1184,7 +1234,8 @@ public sealed class CreditReservationSqlTests
             });
         public Task<ReserveCreditResult> ReserveIn(IServiceProvider sp, Context context)
             => sp.GetRequiredService<CreditReservationService>().ReserveAsync(Student, context.Attendance,
-                Pass.Sn, Tickets.Marker + ":" + context.Item, Now.AddTicks(1234), processingItemSn: context.Item);
+                Pass.Sn, Tickets.Marker + ":" + context.Item, Now.AddTicks(1234),
+                CreditReservationSource.ClassWorkItem, CreditReservationSource.NumberKey(context.Item));
         public async Task<int> HoldCount()
         {
             using var c = Tickets.Open();
@@ -1219,6 +1270,11 @@ public sealed class CreditReservationSqlTests
                     foreach (var owner in ownedStudents)
                         await c.ExecuteAsync("DELETE dbo.device_record WHERE usr_id=@owner AND device_id=@Marker",
                             new { owner, Tickets.Marker }, tx);
+                    foreach (var owner in ownedStudents)
+                        await c.ExecuteAsync("""
+                            DELETE dbo.sdt_presence_correction_log
+                            WHERE user_id=@owner AND operator_id=@Marker;
+                            """, new { owner, Tickets.Marker }, tx);
                     foreach (var attendance in attendances)
                     {
                         foreach (var owner in ownedStudents)
@@ -1269,7 +1325,9 @@ public sealed class CreditReservationSqlTests
                              + (SELECT COUNT(*) FROM dbo.cls_scdle_arnge WHERE class_name=@Marker)
                              + (SELECT COUNT(*) FROM dbo.sdt_ticket_credit_reservation WHERE pass_sn=@pass)
                              + (SELECT COUNT(*) FROM dbo.class_processing_item WHERE user_id=@owner)
-                             + (SELECT COUNT(*) FROM dbo.device_record WHERE usr_id=@owner);
+                             + (SELECT COUNT(*) FROM dbo.device_record WHERE usr_id=@owner)
+                             + (SELECT COUNT(*) FROM dbo.sdt_presence_correction_log
+                                WHERE user_id=@owner AND operator_id=@Marker);
                         """, new { owner, Tickets.Marker, pass = Pass?.Sn ?? 0 }, tx) != 0)
                         throw new InvalidOperationException("Reservation test data remains.");
                     foreach (var session in sessions)

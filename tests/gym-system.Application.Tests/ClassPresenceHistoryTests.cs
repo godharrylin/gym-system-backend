@@ -93,4 +93,34 @@ public sealed class ClassPresenceHistoryTests
         Assert.True(ClassPresenceHistory.At([unresolved], Cutoff, unresolved.RequestId).Known);
         Assert.False(ClassPresenceHistory.At([unresolved], Cutoff).Known);
     }
+
+    [Fact]
+    public void YesterdayEntryIsCrossDayUntilTodayHasAnEffectiveEvent()
+    {
+        Assert.Equal(CurrentPresenceState.CrossDay, ClassPresenceHistory.CurrentAt([], Cutoff, true).State);
+        var todayEntry = Event(1, Cutoff.AddMinutes(-5));
+        Assert.Equal(CurrentPresenceState.Inside,
+            ClassPresenceHistory.CurrentAt([todayEntry], Cutoff, true).State);
+        var todayExit = Event(2, Cutoff.AddMinutes(-1));
+        Assert.Equal(CurrentPresenceState.Outside,
+            ClassPresenceHistory.CurrentAt([todayEntry, todayExit], Cutoff, true).State);
+        Assert.Equal(CurrentPresenceState.Outside, ClassPresenceHistory.CurrentAt([], Cutoff, false).State);
+    }
+
+    [Fact]
+    public void ManualConfirmationProvidesTodaysEvidenceWithoutReusingYesterdayEntry()
+    {
+        var manual = Event(1, Cutoff.AddMinutes(-5)) with
+        {
+            RequestId = null, RequestedAt = Cutoff.AddMinutes(-5),
+            EvidenceSource = "Manual", EvidenceSn = 42
+        };
+        var current = ClassPresenceHistory.CurrentAt([manual], Cutoff, true);
+        var attendance = ClassPresenceHistory.At([manual], Cutoff);
+        Assert.Equal(CurrentPresenceState.Inside, current.State);
+        Assert.True(attendance.Inside);
+        Assert.Equal(Cutoff.AddMinutes(-5), attendance.EntryAt);
+        Assert.Equal("Manual", attendance.EntrySource);
+        Assert.Equal(42L, attendance.EntrySn);
+    }
 }
