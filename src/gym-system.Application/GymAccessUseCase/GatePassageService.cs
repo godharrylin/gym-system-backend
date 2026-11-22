@@ -28,16 +28,40 @@ public sealed class GatePassageService(
     ILogger<GatePassageService> logger,
     IClassAdmissionService? classes = null)
 {
-    public async Task<GatePassageResult> ExecuteAsync(
+    public Task<GatePassageResult> ExecuteAsync(
         GateDeviceAuthorization device, Guid requestId, string? phone, CancellationToken ct)
+        => ExecuteCoreAsync(new(device.Station.Direction, device), requestId, phone, ct);
+
+    public Task<GatePassageResult> ExecuteManualAsync(string studentId, GateDirection direction,
+        string operatorId, Guid requestId, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(studentId) || studentId.Length > 50
+            || string.IsNullOrWhiteSpace(operatorId) || operatorId.Length > 50
+            || direction is not (GateDirection.Entry or GateDirection.Exit))
+            throw new ArgumentException("Invalid manual passage identity or direction.");
+        return ExecuteCoreAsync(new(direction, null, studentId.Trim(), operatorId.Trim()), requestId, null, ct);
+    }
+
+    private sealed record Operation(GateDirection Direction, GateDeviceAuthorization? Device,
+        string? StudentId = null, string? OperatorId = null)
+    {
+        public bool Manual => OperatorId is not null;
+    }
+
+    private async Task<GatePassageResult> ExecuteCoreAsync(Operation operation, Guid requestId,
+        string? phone, CancellationToken ct)
     {
         if (requestId == Guid.Empty)
-            return RejectWithoutRecord(requestId, device, "GATE_REQUEST_ID_REQUIRED", "缺少有效的請求識別碼。");
+            return RejectWithoutRecord(requestId, operation, "GATE_REQUEST_ID_REQUIRED", "缺少有效的請求識別碼。");
 
         var prior = await passages.FindByRequestIdAsync(requestId, ct);
-        if (prior is not null) return Replay(prior);
+        if (prior is not null) return ReplayFor(operation, prior);
 
-        var check = device.Station.Direction == GateDirection.Entry
+        var check = operation.Manual
+            ? operation.Direction == GateDirection.Entry
+                ? await eligibility.IdentifyEntryByIdAsync(operation.StudentId!, ct)
+                : await eligibility.CheckExitByIdAsync(operation.StudentId!, ct)
+            : operation.Direction == GateDirection.Entry
             ? classes is null
                 ? await eligibility.CheckEntryAsync(phone, ct)
                 : await eligibility.IdentifyEntryAsync(phone, ct)
@@ -47,7 +71,7 @@ public sealed class GatePassageService(
         ClassPreparation? preparation = null;
         bool created;
         if (classes is null)
-            created = await passages.TryCreateAsync(requestId, device, check.UserId, identity, roles, check.EvaluatedAt, ct);
+            created = await CreateAsync(operation, requestId, check.UserId, identity, roles, check.EvaluatedAt, ct);
         else
         {
             await unitOfWork.BeginAsync(ct);
@@ -56,8 +80,8 @@ public sealed class GatePassageService(
                 // Calendar coordination precedes Requested insertion: A cannot deadlock on an
                 // uncommitted request while its sender waits for the same calendar lock.
                 await classes.LockAsync(ct);
-                created = await passages.TryCreateAsync(requestId, device, check.UserId, identity, roles, clock.Now(), ct);
-                if (created && check.RequiresClassAndReservationCheck && device.Station.Direction == GateDirection.Entry)
+                created = await CreateAsync(operation, requestId, check.UserId, identity, roles, clock.Now(), ct);
+                if (created && check.RequiresClassAndReservationCheck && operation.Direction == GateDirection.Entry)
                     preparation = await classes.PrepareEntryAsync(requestId, check.UserId!, ct);
                 await unitOfWork.CommitAsync(ct);
             }
@@ -66,11 +90,11 @@ public sealed class GatePassageService(
                 await unitOfWork.RollbackAsync(CancellationToken.None);
                 logger.LogWarning(error, "Student class preparation rejected. RequestId={RequestId}", requestId);
                 // Roll back provisional lifecycle/attendance/holds together. Retain a separate denial attempt.
-                created = await passages.TryCreateAsync(requestId, device, check.UserId, identity, roles, clock.Now(), ct);
+                created = await CreateAsync(operation, requestId, check.UserId, identity, roles, clock.Now(), ct);
                 if (!created)
-                    return Replay(await passages.FindByRequestIdAsync(requestId, ct)
+                    return ReplayFor(operation, await passages.FindByRequestIdAsync(requestId, ct)
                         ?? throw new InvalidOperationException("Duplicate gate request was not readable."));
-                return await FinishAsync(device, check, requestId, "Denied", "CLASS_PREPARATION_REJECTED",
+                return await FinishAsync(operation, check, requestId, "Denied", "CLASS_PREPARATION_REJECTED",
                     "課程或額度狀態已變更，請洽工作人員。", false, false, false, clock.Now(), null, ct);
             }
             catch
@@ -80,50 +104,53 @@ public sealed class GatePassageService(
             }
         }
         if (!created)
-            return Replay(await passages.FindByRequestIdAsync(requestId, ct)
+            return ReplayFor(operation, await passages.FindByRequestIdAsync(requestId, ct)
                 ?? throw new InvalidOperationException("Duplicate gate request was not readable after the unique conflict."));
 
         if (!check.BasicEligibilityPassed)
-            return await FinishAsync(device, check, requestId, "Denied", check.Code, check.Message,
+            return await FinishAsync(operation, check, requestId, "Denied", check.Code, check.Message,
                 false, false, false, check.EvaluatedAt, null, ct);
 
         // Stage 03/04 must establish class-window permission and reserve the student's credit.
         // Never turn stage-01's basic ticket check into door authorization.
-        if (device.Station.Direction == GateDirection.Entry && check.RequiresClassAndReservationCheck && classes is null)
-            return await FinishAsync(device, check, requestId, "Denied", "CLASS_RESERVATION_NOT_IMPLEMENTED",
+        if (operation.Direction == GateDirection.Entry && check.RequiresClassAndReservationCheck && classes is null)
+            return await FinishAsync(operation, check, requestId, "Denied", "CLASS_RESERVATION_NOT_IMPLEMENTED",
                 "學生進場仍需完成課程時段與額度占用驗證，目前不開門。", false, false, false,
                 check.EvaluatedAt, "Awaiting stage 03/04 class/reservation authorization.", ct);
 
         if (preparation is { Allowed: false })
-            return await FinishAsync(device, check, requestId, "Denied", preparation.Code, preparation.Message,
+            return await FinishAsync(operation, check, requestId, "Denied", preparation.Code, preparation.Message,
                 false, false, false, clock.Now(), null, ct);
 
         if (!commandGate.TryEnter())
-            return await FinishAsync(device, check, requestId, "Failed", "DEVICE_BUSY",
+            return await FinishAsync(operation, check, requestId, "Failed", "DEVICE_BUSY",
                 "三叉機正在處理另一筆指令，請稍後再試。", false, false, false,
                 clock.Now(), null, ct);
 
         try
         {
             // Revalidate immediately before dispatch. Never hold a database transaction over the network call.
-            var currentDevice = await devices.FindAuthorizationAsync(device.Session.Id, ct);
-            if (currentDevice?.IsValidAt(clock.Now()) != true)
-                return await FinishAsync(device, check, requestId, "Denied", "DEVICE_AUTHORIZATION_CHANGED",
+            if (operation.Device is { } device)
+            {
+                var currentDevice = await devices.FindAuthorizationAsync(device.Session.Id, ct);
+                if (currentDevice?.IsValidAt(clock.Now()) != true)
+                    return await FinishAsync(operation, check, requestId, "Denied", "DEVICE_AUTHORIZATION_CHANGED",
                     "裝置授權已失效或被其他裝置取代，目前未送出開門指令。", false, false, false,
                     clock.Now(), null, ct);
+            }
             var result = await turnstile.OpenDoorAsync(turnstileSettings.ControllerSN,
-                device.Station.Direction == GateDirection.Entry
+                operation.Direction == GateDirection.Entry
                     ? turnstileSettings.EntryDoorNo : turnstileSettings.ExitDoorNo, ct);
             var respondedAt = clock.Now(); // Confirmed business event time is receipt of the vendor success response.
             var affectsPresence = result.Outcome == TurnstileOutcome.Succeeded && !result.IsSimulated;
-            return await FinishAsync(device, check, requestId, result.Outcome.ToString(), result.Code,
+            return await FinishAsync(operation, check, requestId, result.Outcome.ToString(), result.Code,
                 result.Message, result.Succeeded, result.IsSimulated, affectsPresence, respondedAt, null,
                 CancellationToken.None);
         }
         catch (OperationCanceledException)
         {
             var at = clock.Now();
-            await FinishAsync(device, check, requestId, "Unknown", "REQUEST_CANCELLED_RESULT_UNKNOWN",
+            await FinishAsync(operation, check, requestId, "Unknown", "REQUEST_CANCELLED_RESULT_UNKNOWN",
                 "請求已中止，無法確認開門結果，請勿立即重送。", false, false, false, at,
                 "Client/server cancellation after dispatch; result unknown.", CancellationToken.None);
             throw;
@@ -132,7 +159,7 @@ public sealed class GatePassageService(
     }
 
     private async Task<GatePassageResult> FinishAsync(
-        GateDeviceAuthorization device, GymAccessEligibilityResult check, Guid requestId,
+        Operation operation, GymAccessEligibilityResult check, Guid requestId,
         string outcome, string code, string message, bool success, bool simulated,
         bool affectsPresence, DateTime respondedAt, string? remark, CancellationToken ct)
     {
@@ -142,11 +169,11 @@ public sealed class GatePassageService(
             if (classes is not null)
             {
                 await classes.LockAsync(ct);
-                if (check.UserId is not null && (device.Station.Direction == GateDirection.Exit
+                if (check.UserId is not null && (operation.Direction == GateDirection.Exit
                     || check.IdentityKind == GymAccessIdentityKind.Student))
                 {
                     var completion = await classes.CompleteAsync(requestId, check.UserId,
-                        device.Station.Direction, outcome, simulated, respondedAt, ct);
+                        operation.Direction, outcome, simulated, respondedAt, ct);
                     code = completion.Code ?? code;
                     message = completion.Message ?? message;
                 }
@@ -154,7 +181,7 @@ public sealed class GatePassageService(
             if (!await passages.CompleteAsync(requestId, outcome, code, success, simulated,
                     affectsPresence, respondedAt, remark, ct))
                 throw new InvalidOperationException("Gate operation no longer has a Requested row to complete.");
-            if (affectsPresence && device.Station.Direction == GateDirection.Entry &&
+            if (affectsPresence && operation.Direction == GateDirection.Entry &&
                 check.IdentityKind == GymAccessIdentityKind.Student && check.UserId is not null &&
                 !await profiles.UpdateLastVisitAsync(check.UserId, respondedAt, ct))
                 throw new InvalidOperationException("Student profile visit timestamp could not be updated.");
@@ -166,7 +193,25 @@ public sealed class GatePassageService(
             logger.LogCritical("Gate result persistence failed. RequestId={RequestId} VendorOutcome={Outcome}", requestId, outcome);
             throw;
         }
-        return new(requestId, outcome, code, message, device.Station.Direction, check.UserId, simulated);
+        return new(requestId, outcome, code, message, operation.Direction, check.UserId, simulated);
+    }
+
+    private Task<bool> CreateAsync(Operation operation, Guid requestId, string? userId,
+        string identity, string roles, DateTime at, CancellationToken ct)
+        => operation.Manual
+            ? passages.TryCreateManualAsync(requestId, operation.StudentId!, operation.OperatorId!,
+                operation.Direction, identity, roles, at, ct)
+            : passages.TryCreateAsync(requestId, operation.Device!, userId, identity, roles, at, ct);
+
+    private static GatePassageResult ReplayFor(Operation operation, GatePassageRecord record)
+    {
+        var matches = operation.Manual
+            ? record.OperationKind == "ManualGate" && record.UserId == operation.StudentId
+                && record.OperatorId == operation.OperatorId && record.Direction == operation.Direction
+            : record.OperationKind == "CustomerGate" && record.StationId == operation.Device!.Station.Id
+                && record.DeviceSessionId == operation.Device.Session.Id && record.Direction == operation.Direction;
+        return matches ? Replay(record) : RejectWithoutRecord(record.RequestId, operation,
+            "GATE_REQUEST_CONTENT_MISMATCH", "相同操作識別碼已用於其他操作，未發送開門指令。");
     }
 
     private static GatePassageResult Replay(GatePassageRecord record) => record.Outcome switch
@@ -191,7 +236,7 @@ public sealed class GatePassageService(
         return check.IdentityKind.ToString();
     }
 
-    private static GatePassageResult RejectWithoutRecord(Guid id, GateDeviceAuthorization device, string code, string message) =>
-        new(id, "Denied", code, message, device.Station.Direction);
+    private static GatePassageResult RejectWithoutRecord(Guid id, Operation operation, string code, string message) =>
+        new(id, "Denied", code, message, operation.Direction);
 }
 

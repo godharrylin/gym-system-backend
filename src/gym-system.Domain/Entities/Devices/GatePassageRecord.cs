@@ -2,8 +2,8 @@ namespace gym_system.Domain.Entities.Devices;
 
 public sealed record GatePassageRecord(
     Guid RequestId,
-    int StationId,
-    Guid DeviceSessionId,
+    int? StationId,
+    Guid? DeviceSessionId,
     GateDirection Direction,
     string Outcome,
     string ResultCode,
@@ -12,5 +12,7 @@ public sealed record GatePassageRecord(
     bool? IsSimulated,
     DateTime RequestedAt,
     DateTime? RespondedAt,
-    bool AffectsPresence);
+    bool AffectsPresence,
+    string OperationKind = "CustomerGate",
+    string? OperatorId = null);
 

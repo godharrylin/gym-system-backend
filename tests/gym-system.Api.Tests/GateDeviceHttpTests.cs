@@ -144,6 +144,9 @@ public sealed class GateDeviceHttpTests
 
     private sealed class StubPassages : IGatePassageRepository
     {
+        public Task<bool> TryCreateManualAsync(Guid requestId, string userId, string operatorId,
+            GateDirection direction, string identityKind, string roleSnapshot, DateTime requestedAt, CancellationToken ct)
+            => throw new NotSupportedException();
         public Task<GatePassageRecord?> FindByRequestIdAsync(Guid requestId, CancellationToken ct) => Task.FromResult<GatePassageRecord?>(null);
         public Task<bool> TryCreateAsync(Guid requestId, GateDeviceAuthorization device, string? userId,
             string identityKind, string roleSnapshot, DateTime requestedAt, CancellationToken ct) => Task.FromResult(true);

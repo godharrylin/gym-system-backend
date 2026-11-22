@@ -18,6 +18,86 @@ namespace gym_system.Api.Tests;
 public sealed class CreditReservationSqlTests
 {
     [SqlServerFact]
+    public async Task ManualGateRecordsRealOperatorWithoutDeviceSessionAndUsesNormalReservationAndA()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        var command = new ManualCommand(() => { f.Tickets.Clock.Value = f.Now.AddMilliseconds(125); return TurnstileCommandResult.Accepted(false); });
+        var request = Guid.NewGuid();
+        Assert.True((await f.ExecuteManualGate(command, GateDirection.Entry, request)).Succeeded);
+        Assert.True((await f.ExecuteManualGate(command, GateDirection.Entry, request)).Replayed);
+        Assert.Equal(1, command.Calls);
+        using var c = f.Tickets.Open();
+        var row = await c.QuerySingleAsync<(string Method, string Kind, string Operator, int? Station, Guid? Session, bool Affects)>("""
+            SELECT method,operation_kind,operator_id,gate_station_sn,gate_device_session_id,affects_presence
+            FROM dbo.device_record WHERE request_id=@request AND usr_id=@Student;
+            """, new { request, f.Student });
+        Assert.Equal("Manual_Open", row.Method);
+        Assert.Equal("ManualGate", row.Kind);
+        Assert.Equal(f.ManualOperator, row.Operator);
+        Assert.NotEqual(f.Student, row.Operator);
+        Assert.Null(row.Station);
+        Assert.Null(row.Session);
+        Assert.True(row.Affects);
+        Assert.Equal(CreditReservationState.Reserved, Assert.Single(await f.Holds()).State);
+        Assert.Equal(1, (await f.Tickets.Pass(f.Pass.Sn)).Remaining);
+        f.Tickets.Clock.Value = f.Now.AddMinutes(6);
+        Assert.Equal("ATTENDANCE_CONFIRMED", (await f.Confirm()).Code);
+        Assert.Equal(CreditReservationState.Fixed, Assert.Single(await f.Holds()).State);
+    }
+
+    [SqlServerFact]
+    public async Task ManualGateExitStillWorksWithExpiredTicketAndReleasesOnlyTemporaryCredit()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        var command = new ManualCommand(() => { f.Tickets.Clock.Value = f.Now.AddMilliseconds(125); return TurnstileCommandResult.Accepted(false); });
+        Assert.True((await f.ExecuteManualGate(command, GateDirection.Entry)).Succeeded);
+        using var c = f.Tickets.Open();
+        await c.ExecuteAsync("UPDATE dbo.sdt_ticket_pass SET valid_status='Expire' WHERE pass_sn=@pass AND owner_id=@Student",
+            new { pass = f.Pass.Sn, f.Student });
+        Assert.True((await f.ExecuteManualGate(command, GateDirection.Exit)).Succeeded);
+        Assert.Equal(CreditReservationState.Released, Assert.Single(await f.Holds()).State);
+        Assert.Equal(2, command.Calls);
+    }
+
+    [SqlServerFact]
+    public async Task ManualGateCannotBypassDisabledClassProcessing()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        f.Tickets.Provider.GetRequiredService<ClassProcessingSettings>().Enabled = false;
+        var command = new ManualCommand(() => TurnstileCommandResult.Accepted(false));
+        var result = await f.ExecuteManualGate(command, GateDirection.Entry);
+        Assert.Equal("CLASS_PROCESSING_NOT_ENABLED", result.Code);
+        Assert.Equal(0, command.Calls);
+        Assert.Equal(0, await f.HoldCount());
+    }
+
+    [SqlServerFact]
+    public async Task ManualGateUnknownRetainsCreditForReviewAndNeverClaimsPresence()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        var command = new ManualCommand(() => new(TurnstileOutcome.Unknown, false, "CONTROL_COMMAND_TIMEOUT", "Test unknown"));
+        var request = Guid.NewGuid();
+        Assert.Equal("Unknown", (await f.ExecuteManualGate(command, GateDirection.Entry, request)).Outcome);
+        Assert.Equal("Unknown", (await f.ExecuteManualGate(command, GateDirection.Entry, request)).Outcome);
+        Assert.Equal(1, command.Calls);
+        Assert.Equal(CreditReservationState.NeedsReview, Assert.Single(await f.Holds()).State);
+        using var c = f.Tickets.Open();
+        Assert.False(await c.ExecuteScalarAsync<bool>("SELECT affects_presence FROM dbo.device_record WHERE request_id=@request", new { request }));
+    }
+
+    private sealed class ManualCommand(Func<TurnstileCommandResult> reply) : ITurnstileCommandClient
+    {
+        public int Calls;
+        public Task<TurnstileCommandResult> OpenDoorAsync(int sn, int door, CancellationToken ct)
+        { Calls++; return Task.FromResult(reply()); }
+        public Task<TurnstileCommandResult> QueryStatusAsync(int sn, CancellationToken ct) => throw new NotSupportedException();
+    }
+
+    [SqlServerFact]
     public async Task SettlementFailureOfOneStudentDoesNotPreventAnotherFromCompleting()
     {
         await using var f = new Fixture();
@@ -975,6 +1055,35 @@ public sealed class CreditReservationSqlTests
         private readonly List<int> sessions = [];
         private readonly List<int> attendances = [];
         private readonly HashSet<string> ownedStudents = [];
+        private readonly HashSet<Guid> manualRequests = [];
+        public string? ManualOperator { get; private set; }
+
+        public async Task<GatePassageResult> ExecuteManualGate(ITurnstileCommandClient commands, GateDirection direction, Guid? requestId = null)
+        {
+            if (ManualOperator is null)
+            {
+                ManualOperator = await Tickets.AddStudent();
+                ownedStudents.Add(ManualOperator);
+                using var c = Tickets.Open();
+                Assert.Equal(1, await c.ExecuteAsync("""
+                    INSERT dbo.user_role (usr_id,bmc_role_id,user_role_is_active,user_role_cdt)
+                    SELECT @admin,bmc_role_id,1,@now FROM dbo.bmc_role WHERE bmc_role_code='Admin';
+                    """, new { admin = ManualOperator, now = Now }));
+            }
+            var id = requestId ?? Guid.NewGuid();
+            manualRequests.Add(id);
+            using var scope = Tickets.Provider.CreateScope();
+            var sp = scope.ServiceProvider;
+            var identity = new GymAccessEligibilityService(sp.GetRequiredService<IUserRepository>(),
+                sp.GetRequiredService<IUserRoleRepository>(), sp.GetRequiredService<IStudentProfileRepository>(),
+                sp.GetRequiredService<ICurrentTicketService>(), sp.GetRequiredService<IStudentTicketPassQueryService>(),
+                sp.GetRequiredService<IUnitOfWork>(), Tickets.Clock, NullLogger<GymAccessEligibilityService>.Instance);
+            var service = new GatePassageService(identity, sp.GetRequiredService<IGateDeviceRepository>(),
+                sp.GetRequiredService<IGatePassageRepository>(), sp.GetRequiredService<IStudentProfileRepository>(),
+                sp.GetRequiredService<IUnitOfWork>(), Tickets.Clock, commands, new TurnstileSettings(),
+                new DeviceTestCommandGate(), NullLogger<GatePassageService>.Instance, sp.GetRequiredService<IClassAdmissionService>());
+            return await service.ExecuteManualAsync(Student, direction, ManualOperator, id, default);
+        }
 
         public async Task Initialize(int startOffsetMinutes = -5, int paidAtOffsetMinutes = 0, string type = "PACK")
         {
@@ -1253,6 +1362,19 @@ public sealed class CreditReservationSqlTests
                     foreach (var owner in ownedStudents)
                         if (await c.ExecuteScalarAsync<string>("SELECT usr_name FROM dbo.users WHERE usr_id=@owner", new { owner }, tx) != Tickets.Marker)
                             throw new InvalidOperationException("Additional test student ownership mismatch.");
+                    foreach (var request in manualRequests)
+                    {
+                        var rows = (await c.QueryAsync<(string User, string Operator, string Kind)>(
+                            "SELECT usr_id,operator_id,operation_kind FROM dbo.device_record WHERE request_id=@request", new { request }, tx)).ToArray();
+                        if (rows.Any(row => row.User != Student || row.Operator != ManualOperator || row.Kind != "ManualGate"))
+                            throw new InvalidOperationException("Manual gate cleanup ownership mismatch.");
+                        await c.ExecuteAsync("""
+                            DELETE dbo.device_record WHERE request_id=@request AND usr_id=@Student
+                                AND operator_id=@admin AND operation_kind='ManualGate';
+                            """, new { request, Student, admin = ManualOperator }, tx);
+                        if (await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM dbo.device_record WHERE request_id=@request", new { request }, tx) != 0)
+                            throw new InvalidOperationException("Manual gate test event remains.");
+                    }
                     foreach (var attendance in attendances)
                     {
                         var usageOwners = await c.QueryAsync<string?>("""

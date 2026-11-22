@@ -1,4 +1,5 @@
 using Dapper;
+using System.Data;
 using gym_system.Domain.Entities.Devices;
 using gym_system.Domain.Repositories;
 using gym_system.Infrastructures.Connections;
@@ -16,7 +17,7 @@ internal sealed class SqlGatePassageRepository(ISqlSession session) : IGatePassa
                    outcome AS Outcome,result_code AS ResultCode,usr_id AS UserId,
                    identity_kind AS IdentityKind,is_simulated AS IsSimulated,
                    requested_at AS RequestedAt,responded_at AS RespondedAt,
-                   affects_presence AS AffectsPresence
+                   affects_presence AS AffectsPresence,operation_kind AS OperationKind,operator_id AS OperatorId
             FROM dbo.device_record WHERE request_id=@requestId;
             """, new { requestId }, session.Transaction, cancellationToken: ct));
         if (row is null) return null;
@@ -24,7 +25,7 @@ internal sealed class SqlGatePassageRepository(ISqlSession session) : IGatePassa
             throw new InvalidOperationException("Stored gate passage direction must be Entry(1) or Exit(2).");
         return new(row.RequestId, row.StationId, row.DeviceSessionId, (GateDirection)row.Direction,
             row.Outcome, row.ResultCode, row.UserId, row.IdentityKind, row.IsSimulated,
-            row.RequestedAt, row.RespondedAt, row.AffectsPresence);
+            row.RequestedAt, row.RespondedAt, row.AffectsPresence, row.OperationKind, row.OperatorId);
     }
 
     public async Task<bool> TryCreateAsync(Guid requestId, GateDeviceAuthorization device,
@@ -63,16 +64,46 @@ internal sealed class SqlGatePassageRepository(ISqlSession session) : IGatePassa
                    device_record_dt=CASE WHEN @affectsPresence=1 THEN @respondedAt ELSE device_record_dt END,
                    remark=@remark
              WHERE request_id=@requestId AND outcome='Requested';
-            """, new { requestId, outcome, resultCode, isSuccess, isSimulated,
-                affectsPresence, respondedAt, remark }, session.Transaction, cancellationToken: ct));
+            """, WithTime(new { requestId, outcome, resultCode, isSuccess, isSimulated,
+                affectsPresence, respondedAt, remark }, "respondedAt", respondedAt), session.Transaction, cancellationToken: ct));
         return changed == 1;
+    }
+
+    public async Task<bool> TryCreateManualAsync(Guid requestId, string userId, string operatorId,
+        GateDirection direction, string identityKind, string roleSnapshot, DateTime requestedAt, CancellationToken ct)
+    {
+        if (requestId == Guid.Empty || string.IsNullOrWhiteSpace(userId) || userId.Length > 50
+            || string.IsNullOrWhiteSpace(operatorId) || operatorId.Length > 50
+            || direction is not (GateDirection.Entry or GateDirection.Exit))
+            throw new ArgumentException("Invalid manual gate operation.");
+        try
+        {
+            var count = await session.Connection.ExecuteAsync(new CommandDefinition("""
+                INSERT dbo.device_record (usr_id,operator_id,direction,method,is_success,device_record_dt,
+                    request_id,identity_kind,role_snapshot,operation_kind,outcome,result_code,
+                    requested_at,affects_presence,is_simulated)
+                VALUES (@userId,@operatorId,@direction,N'Manual_Open',0,@requestedAt,@requestId,
+                    @identityKind,@roleSnapshot,'ManualGate','Requested','REQUESTED',@requestedAt,0,0);
+                """, WithTime(new { requestId, userId, operatorId, direction = (int)direction,
+                    identityKind, roleSnapshot, requestedAt }, "requestedAt", requestedAt),
+                session.Transaction, cancellationToken: ct));
+            return count == 1;
+        }
+        catch (SqlException error) when (error.Number is 2601 or 2627) { return false; }
+    }
+
+    private static DynamicParameters WithTime(object values, string name, DateTime value)
+    {
+        var parameters = new DynamicParameters(values);
+        parameters.Add(name, value, DbType.DateTime2);
+        return parameters;
     }
 
     private sealed class GatePassageRow
     {
         public Guid RequestId { get; init; }
-        public int StationId { get; init; }
-        public Guid DeviceSessionId { get; init; }
+        public int? StationId { get; init; }
+        public Guid? DeviceSessionId { get; init; }
         public int Direction { get; init; }
         public string Outcome { get; init; } = string.Empty;
         public string ResultCode { get; init; } = string.Empty;
@@ -82,6 +113,8 @@ internal sealed class SqlGatePassageRepository(ISqlSession session) : IGatePassa
         public DateTime RequestedAt { get; init; }
         public DateTime? RespondedAt { get; init; }
         public bool AffectsPresence { get; init; }
+        public string OperationKind { get; init; } = "CustomerGate";
+        public string? OperatorId { get; init; }
     }
 }
 

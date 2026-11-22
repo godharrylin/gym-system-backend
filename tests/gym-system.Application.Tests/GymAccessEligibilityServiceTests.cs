@@ -14,6 +14,38 @@ namespace gym_system.Application.Tests;
 public sealed class GymAccessEligibilityServiceTests
 {
     [Fact]
+    public async Task ManualIdLookupUsesSameStudentChecksWithoutPhoneLookupOrTicketWrites()
+    {
+        var f = new Fixture();
+        var result = await f.Service.IdentifyEntryByIdAsync("U1");
+        Assert.True(result.BasicEligibilityPassed);
+        Assert.True(result.RequiresClassAndReservationCheck);
+        Assert.Equal("U1", f.Users.LastId);
+        Assert.Null(f.Users.LastPhone);
+        Assert.Equal(0, f.Passes.Reconciliations);
+        Assert.Equal(0, f.Work.Begins);
+    }
+
+    [Fact]
+    public async Task ManualIdLookupRejectsMissingStudentAndProfile()
+    {
+        var f = new Fixture();
+        Assert.False((await f.Service.IdentifyEntryByIdAsync("MISSING")).BasicEligibilityPassed);
+        f.Profiles.Profile = null;
+        Assert.Equal("GYM_STUDENT_PROFILE_MISSING", (await f.Service.IdentifyEntryByIdAsync("U1")).Code);
+    }
+
+    [Fact]
+    public async Task ManualIdExitRemainsAllowedForInactiveUserWithTicketAnomalies()
+    {
+        var f = new Fixture();
+        f.Users.User = User.Rehydrate("U1", "Test", "0912345678", "test-only", false);
+        var result = await f.Service.CheckExitByIdAsync("U1");
+        Assert.True(result.BasicEligibilityPassed);
+        Assert.Contains("GYM_ACCOUNT_INACTIVE", result.WarningCodes);
+        Assert.Equal(0, f.Passes.Reconciliations);
+    }
+    [Fact]
     public async Task GateIdentityCheckDoesNotReconcileTicketsOrStartTransaction()
     {
         var f = new Fixture();
@@ -368,10 +400,11 @@ public sealed class GymAccessEligibilityServiceTests
     {
         public User? User = gym_system.Domain.Entities.Users.User.Rehydrate("U1", "Test", "0912345678", "test-only", true);
         public int Lookups;
-        public string? LastPhone;
+        public string? LastPhone, LastId;
         public Task<User?> FindUserByPhoneAsync(string phone, CancellationToken ct)
         { Lookups++; LastPhone = phone; return Task.FromResult(User); }
-        public Task<User?> FindUserByIdAsync(string userId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<User?> FindUserByIdAsync(string userId, CancellationToken ct)
+        { Lookups++; LastId = userId; return Task.FromResult(User?.Id == userId ? User : null); }
         public Task<IReadOnlyList<string>> GetExistingPhonesAsync(IReadOnlyList<string> phones, CancellationToken ct) => throw new NotSupportedException();
         public Task<string> AddAsync(User user, CancellationToken ct) => throw new NotSupportedException();
         public Task<bool> ExistsPhoneForOtherUserAsync(string userId, string phone, CancellationToken ct) => throw new NotSupportedException();

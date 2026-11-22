@@ -23,7 +23,19 @@ public sealed class GymAccessEligibilityService(
         var now = clock.Now();
         var (user, error) = await IdentifyAsync(phone, now, ct);
         if (error is not null) return error;
-        var member = user!;
+        return await IdentifyEntryMemberAsync(user!, now, ct);
+    }
+
+    public async Task<GymAccessEligibilityResult> IdentifyEntryByIdAsync(string userId, CancellationToken ct = default)
+    {
+        var now = clock.Now();
+        var member = await FindByIdAsync(userId, ct);
+        return member is null ? Reject("GYM_USER_NOT_FOUND", "尚未註冊會員", now)
+            : await IdentifyEntryMemberAsync(member, now, ct);
+    }
+
+    private async Task<GymAccessEligibilityResult> IdentifyEntryMemberAsync(User member, DateTime now, CancellationToken ct)
+    {
         if (!member.IsActive)
             return Reject("GYM_ACCOUNT_INACTIVE", "帳號已停用，請洽工作人員", now, member.Id);
 
@@ -86,7 +98,27 @@ public sealed class GymAccessEligibilityService(
         var now = clock.Now();
         var (user, error) = await IdentifyAsync(phone, now, ct);
         if (error is not null) return error;
-        var member = user!;
+        return await CheckExitMemberAsync(user!, now, ct);
+    }
+
+    public async Task<GymAccessEligibilityResult> CheckExitByIdAsync(string userId, CancellationToken ct = default)
+    {
+        var now = clock.Now();
+        var member = await FindByIdAsync(userId, ct);
+        return member is null ? Reject("GYM_USER_NOT_FOUND", "尚未註冊會員", now)
+            : await CheckExitMemberAsync(member, now, ct);
+    }
+
+    private Task<User?> FindByIdAsync(string userId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(userId) || userId.Length > 50)
+            throw new ArgumentException("Invalid user ID.");
+        return users.FindUserByIdAsync(userId.Trim(), ct);
+    }
+
+    private async Task<GymAccessEligibilityResult> CheckExitMemberAsync(User member, DateTime now, CancellationToken ct)
+    {
         var warnings = new List<string>();
         if (!member.IsActive) warnings.Add("GYM_ACCOUNT_INACTIVE");
         IReadOnlyList<UserRoleCode> activeRoles = [];
