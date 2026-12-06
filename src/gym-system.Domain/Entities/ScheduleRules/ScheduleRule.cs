@@ -1,4 +1,4 @@
-﻿
+
 namespace gym_system.Domain.Entities.ScheduleRules
 {
     public sealed class ScheduleRule
@@ -6,6 +6,7 @@ namespace gym_system.Domain.Entities.ScheduleRules
         /// <summary>
         ///  schedule rule sn
         /// </summary>
+        public const int ChangeoverMinutes = 10;
         public string RuleSn { get; set; } = string.Empty;
         public string ClassId { get; private set; } = string.Empty;
         public System.DayOfWeek DayOfWeek { get; private set; }
@@ -55,7 +56,7 @@ namespace gym_system.Domain.Entities.ScheduleRules
                 throw new ArgumentException("課程結束時間不可跨越到隔天", nameof(startTime));
             }
 
-            var bufferTime = 10;
+            var bufferTime = ChangeoverMinutes;
             var isActive = true;
             return new ScheduleRule( "",classId.Trim(), dayOfWeek, startTime, duration, endTime, bufferTime, instructorId.Trim(), isActive);
         }

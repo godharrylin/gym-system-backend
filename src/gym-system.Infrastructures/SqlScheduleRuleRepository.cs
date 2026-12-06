@@ -171,21 +171,17 @@ namespace gym_system.Infrastructures
                     cls_scdle_rules_buffer_time,
                     cls_scdle_instructor_id,
                     cls_scdle_rules_is_active
-                FROM dbo.cls_scdle_rules
-                WHERE 1=1
-                AND cls_scdle_rules_day_wk = @DayOfWeek
-                AND cls_scdle_rules_is_active = 1
-                AND @StartTime < DATEADD(MINUTE, cls_scdle_rules_buffer_time, cls_scdle_rules_et) -- 【關鍵 2】A的開始 < B的結束(含buffer)
-                AND cls_scdle_rules_st < DATEADD(MINUTE, @BufferTime, @EndTime)                        -- 【關鍵 3】A的結束(含buffer) > B的開始
-                     
+                FROM dbo.cls_scdle_rules WITH (UPDLOCK, HOLDLOCK)
+                CROSS JOIN (VALUES (-1), (0), (1)) AS adjacent(day_offset)
+                WHERE cls_scdle_rules_day_wk = (@DayOfWeek + adjacent.day_offset + 7) % 7
+                  AND cls_scdle_rules_is_active = 1
+                  AND (@ExcludeRuleSn IS NULL OR cls_scdle_rules_sn <> @ExcludeRuleSn)
+                  AND CAST(@StartTime AS datetime2) < DATEADD(MINUTE, @ChangeoverMinutes,
+                      DATEADD(DAY, adjacent.day_offset, CAST(cls_scdle_rules_et AS datetime2)))
+                  AND DATEADD(DAY, adjacent.day_offset, CAST(cls_scdle_rules_st AS datetime2)) <
+                      DATEADD(MINUTE, @ChangeoverMinutes, CAST(@EndTime AS datetime2))
+                ORDER BY adjacent.day_offset, cls_scdle_rules_st, cls_scdle_rules_sn
                 """;
-
-            if (!string.IsNullOrWhiteSpace(excludeRuleSn))
-            {
-                sql += """
-                    AND cls_scdle_rules_sn <> @ExcludeRuleSn    
-                """;
-            }
 
             var cmd = new CommandDefinition(
                 sql,
@@ -194,7 +190,7 @@ namespace gym_system.Infrastructures
                     newScheduleRule.DayOfWeek,
                     newScheduleRule.StartTime,
                     newScheduleRule.EndTime,
-                    newScheduleRule.BufferTime,
+                    ChangeoverMinutes = ScheduleRule.ChangeoverMinutes,
                     ExcludeRuleSn = excludeRuleSn
                 },
                 transaction: _session.Transaction,

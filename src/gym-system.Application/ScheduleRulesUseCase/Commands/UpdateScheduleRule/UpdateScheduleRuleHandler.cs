@@ -23,7 +23,7 @@ namespace gym_system.Application.ScheduleRulesUseCase.Commands.UpdateScheduleRul
             _unitOfWork = unitOfWork;
         }
 
-        public async Task<bool> Handle(UpdateScheduleRuleCommand command, CancellationToken ct)
+        public async Task<ScheduleRuleSaveResult> Handle(UpdateScheduleRuleCommand command, CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(command.RuleSn))
             {
@@ -33,25 +33,33 @@ namespace gym_system.Application.ScheduleRulesUseCase.Commands.UpdateScheduleRul
             var existingRule = await _scheduleRuleRepository.GetByIdAsync(command.RuleSn, ct);
             if (existingRule is null)
             {
-                throw new InvalidOperationException("排課模板不存在");
+                return new(false, "模板課程不存在，請重新整理課表。");
             }
 
             var course = await _courseRepository.GetByIdAsync(command.ClassId, ct);
             if (course is null)
             {
-                throw new InvalidOperationException("輸入課程不存在 !!");
+                return new(false, "課程不存在");
             }
 
+            if (!course.IsActive) return new(false, "課程已停用");
+
             var instructor = await _roleRepository.GetUserRoleAsync(command.InstructorId, UserRoleCode.Instructor, ct);
-            if (instructor is null || instructor.IsActive == false)
+            if (instructor is null) return new(false, "教師不存在");
+            if (!instructor.IsActive)
             {
-                throw new InvalidOperationException("指導老師不存在或未被啟用");
+                return new(false, "教師未啟用");
             }
+
+            var duration = command.Duration > 0 ? command.Duration : course.Duration;
+            if (!Enum.IsDefined(command.DayOfWeek) || duration <= 0)
+                return new(false, "星期或課程時長無效");
+            if (command.StartTime < TimeSpan.Zero || command.StartTime >= TimeSpan.FromDays(1) || command.StartTime + TimeSpan.FromMinutes(duration) >= TimeSpan.FromDays(1))
+                return new(false, "課程時間必須在同一天內");
 
             await _unitOfWork.BeginAsync(ct);
             try
             {
-                var duration = command.Duration > 0 ? command.Duration : course.Duration;
 
                 var updateRule = ScheduleRule.Rehydrate(
                     command.RuleSn,
@@ -71,7 +79,10 @@ namespace gym_system.Application.ScheduleRulesUseCase.Commands.UpdateScheduleRul
 
                 if (conflictSchedule is not null)
                 {
-                    throw new InvalidOperationException($"該排課已和排課{conflictSchedule.ClassId}衝堂");
+                    var conflictingCourse = await _courseRepository.GetByIdAsync(conflictSchedule.ClassId, ct);
+                    var conflict = ScheduleRuleSaveResult.Conflict(updateRule, conflictSchedule, conflictingCourse?.Name);
+                    await _unitOfWork.RollbackAsync(ct);
+                    return conflict;
                 }
 
                 var result = await _scheduleRuleRepository.UpdateAsync(updateRule, ct);
@@ -84,7 +95,7 @@ namespace gym_system.Application.ScheduleRulesUseCase.Commands.UpdateScheduleRul
                     await _unitOfWork.RollbackAsync(ct);
                 }
 
-                return result;
+                return result ? new(true, "儲存成功") : new(false, "未能更新模板課程，可能已被刪除。請重新整理課表。");
             }
             catch
             {
