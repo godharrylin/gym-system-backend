@@ -7,7 +7,8 @@ public sealed class CreditReservationTests
 {
     private static readonly DateTime Now = new(2026, 10, 17, 19, 5, 0);
     private static CreditReservation Reserved() => CreditReservation.Reserve(
-        10, 20, "GATE:stable-request:10:20", Now, Guid.NewGuid());
+        10, 20, "GATE:stable-request:10:20", Now,
+        CreditReservationSource.GateRequest, CreditReservationSource.GateKey(Guid.NewGuid()));
 
     [Fact]
     public void ConsumptionStopsHoldingOnlyAfterFixedReservationGetsUsageRecord()
@@ -58,7 +59,8 @@ public sealed class CreditReservationTests
         Assert.Throws<InvalidOperationException>(() => released.Fix(Now.AddMinutes(2)));
         Assert.Throws<InvalidOperationException>(() => released.RequireReview(Now.AddMinutes(2), "UNKNOWN", "Late retry."));
         var returned = CreditReservation.Reserve(10, 20, "GATE:new-request:10:20",
-            Now.AddMinutes(2), Guid.NewGuid(), previousReservationSn: 100);
+            Now.AddMinutes(2), CreditReservationSource.GateRequest,
+            CreditReservationSource.GateKey(Guid.NewGuid()), previousReservationSn: 100);
         Assert.True(returned.HoldsCredit);
         Assert.Equal(100L, returned.PreviousReservationSn);
         Assert.NotEqual(released.IdempotencyKey, returned.IdempotencyKey);
@@ -77,9 +79,11 @@ public sealed class CreditReservationTests
     [Fact]
     public void InvalidInputsAndBackdatedTransitionsAreRejectedWithoutChangingOriginal()
     {
-        Assert.Throws<ArgumentException>(() => CreditReservation.Reserve(10, 20, "key", Now));
-        Assert.Throws<ArgumentException>(() => CreditReservation.Reserve(10, 20, "key", Now, Guid.Empty));
-        Assert.Throws<ArgumentException>(() => CreditReservation.Reserve(10, 20, "中文", Now, Guid.NewGuid()));
+        Assert.Throws<ArgumentException>(() => CreditReservation.Reserve(10, 20, "key", Now, "", ""));
+        Assert.Throws<ArgumentException>(() => CreditReservation.Reserve(10, 20, "key", Now,
+            CreditReservationSource.GateRequest, CreditReservationSource.GateKey(Guid.Empty)));
+        Assert.Throws<ArgumentException>(() => CreditReservation.Reserve(10, 20, "中文", Now,
+            CreditReservationSource.GateRequest, CreditReservationSource.GateKey(Guid.NewGuid())));
         var original = Reserved();
         Assert.Throws<ArgumentException>(() => original.Fix(Now.AddSeconds(-1)));
         Assert.Throws<ArgumentException>(() => original.Release(Now, "", ""));
@@ -130,9 +134,9 @@ public sealed class CreditReservationTests
             "state" => valid with { State = (CreditReservationState)99 },
             "empty-key" => valid with { IdempotencyKey = "  " },
             "long-key" => valid with { IdempotencyKey = new string('a', 161) },
-            "source" => valid with { GateRequestId = null, ProcessingItemSn = null },
-            "empty-request" => valid with { GateRequestId = Guid.Empty },
-            "invalid-item" => valid with { ProcessingItemSn = 0 },
+            "source" => valid with { SourceType = "", SourceKey = "" },
+            "empty-request" => valid with { SourceKey = CreditReservationSource.GateKey(Guid.Empty) },
+            "invalid-item" => valid with { SourceType = CreditReservationSource.ClassWorkItem, SourceKey = "0" },
             "previous-self" => valid with { PreviousReservationSn = 100 },
             "review-missing-origin" => reviewed with { ReviewFromState = null },
             "review-invalid-origin" => reviewed with { ReviewFromState = CreditReservationState.Released },
@@ -184,9 +188,10 @@ public sealed class CreditReservationTests
     [Fact]
     public void RehydrationRequiresAssignedIdAndBackgroundSourceIsAccepted()
     {
-        var pending = CreditReservation.Reserve(10, 20, "A:500:20", Now, processingItemSn: 500);
+        var pending = CreditReservation.Reserve(10, 20, "A:500:20", Now,
+            CreditReservationSource.ClassWorkItem, CreditReservationSource.NumberKey(500));
         Assert.Throws<ArgumentException>(() => CreditReservation.Rehydrate(pending.ToData()));
         var data = pending.ToData() with { ReservationSn = 101 };
-        Assert.Equal(500L, CreditReservation.Rehydrate(data).ProcessingItemSn);
+        Assert.Equal(CreditReservationSource.NumberKey(500), CreditReservation.Rehydrate(data).SourceKey);
     }
 }

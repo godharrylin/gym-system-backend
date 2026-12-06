@@ -2,7 +2,8 @@ namespace gym_system.Domain.ClassAttendanceProcessing;
 
 public sealed record StudentClassAttendance(int AttendanceSn, string UserId, int SessionSn,
     string Status, string? Eligibility, string? PassId, DateTime CreatedAt, DateTime UpdatedAt,
-    DateTime? CheckInAt = null, DateTime? CheckOutAt = null, string? Remark = null)
+    DateTime? CheckInAt = null, DateTime? CheckOutAt = null, string? Remark = null,
+    string? CheckInEvidenceSource = null, long? CheckInEvidenceSn = null)
 {
     public bool ConfirmedEligible => Status is "CheckIn" or "CheckOut" && Eligibility == "Eligible";
     public void Validate()
@@ -15,6 +16,11 @@ public sealed record StudentClassAttendance(int AttendanceSn, string UserId, int
         if ((Eligibility == "Eligible" && string.IsNullOrWhiteSpace(PassId)) || PassId?.Length > 50
             || UpdatedAt < CreatedAt)
             throw new ArgumentException("Attendance ticket/time snapshot is inconsistent.");
+        if ((CheckInEvidenceSource is null) != (CheckInEvidenceSn is null)
+            || CheckInEvidenceSource is not (null or "Device" or "Manual")
+            || CheckInEvidenceSn is <= 0
+            || (CheckInEvidenceSource is not null && CheckInAt is null))
+            throw new ArgumentException("Attendance check-in evidence is inconsistent.");
     }
 }
 
@@ -43,7 +49,9 @@ public sealed record ClassGateContext(int AttendanceSn, long? ReservationSn, str
     }
 }
 public sealed record ClassGateEvent(Guid? RequestId, int Direction, string? IdentityKind,
-    string? Outcome, DateTime RequestedAt, DateTime? RespondedAt, bool AffectsPresence, string? ResultCode);
+    string? Outcome, DateTime RequestedAt, DateTime? RespondedAt, bool AffectsPresence, string? ResultCode,
+    int? AttendanceSn = null, string? AdmissionKind = null,
+    string EvidenceSource = "Device", long? EvidenceSn = null);
 
 public sealed record ClassWorkItem(long ItemSn, long JobSn, string UserId, int? AttendanceSn, string State, int Attempts);
 public sealed record ClassWorkJob(long JobSn, int SessionSn, string Phase, string State,
@@ -60,7 +68,10 @@ public interface IClassAttendanceRepository
     Task<StudentClassAttendance> UpdateAttendanceAsync(StudentClassAttendance original, StudentClassAttendance value, CancellationToken ct);
     Task<AdmissionTicket?> FindTicketAsync(string userId, string passId, CancellationToken ct);
     Task<IReadOnlyList<ClassGateEvent>> GetEventsAsync(string userId, DateOnly day, CancellationToken ct);
+    Task<bool> HadUnclosedEntryBeforeDayAsync(string userId, DateOnly day, CancellationToken ct);
     Task BindRequestAsync(Guid requestId, string userId, ClassGateContext context, CancellationToken ct);
+    Task BindExitAsync(Guid requestId, string userId, int attendanceSn, CancellationToken ct);
+    Task BindManualCorrectionAsync(long correctionSn, string userId, int attendanceSn, CancellationToken ct);
     Task<ClassGateContext?> GetRequestContextAsync(Guid requestId, string userId, CancellationToken ct);
     Task EnsureJobsAsync(CourseSessionWindow course, DateTime now, CancellationToken ct);
     Task<long?> GetPriorUnsettledAsync(string userId, DateTime classStart, CancellationToken ct);

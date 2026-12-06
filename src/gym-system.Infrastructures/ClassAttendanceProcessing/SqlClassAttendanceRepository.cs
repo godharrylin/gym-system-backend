@@ -13,7 +13,9 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
         a.sdt_att_record_status AS Status,a.sdt_att_record_ticket_eligibility_state AS Eligibility,
         a.sdt_att_record_ticket_id AS PassId,a.sdt_att_record_create_dt AS CreatedAt,
         a.sdt_att_record_upd_date AS UpdatedAt,a.sdt_att_record_chk_in_time AS CheckInAt,
-        a.sdt_att_record_chk_out_time AS CheckOutAt,a.sdt_att_record_remark AS Remark
+        a.sdt_att_record_chk_out_time AS CheckOutAt,a.sdt_att_record_remark AS Remark,
+        a.sdt_att_record_check_in_evidence_source AS CheckInEvidenceSource,
+        a.sdt_att_record_check_in_evidence_sn AS CheckInEvidenceSn
         """;
     private CommandDefinition Command(string text, object? args, CancellationToken ct)
     {
@@ -70,10 +72,11 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
             INSERT dbo.sdt_att_record (user_id,cls_scdle_arnge_sn,sdt_att_record_status,
                 sdt_att_record_ticket_eligibility_state,sdt_att_record_ticket_id,sdt_att_record_create_dt,
                 sdt_att_record_upd_date,sdt_att_record_chk_in_time,sdt_att_record_chk_out_time,
-                sdt_att_record_remark,sdt_att_record_upd_source,sdt_att_record_upd_by_staff)
+                sdt_att_record_remark,sdt_att_record_check_in_evidence_source,
+                sdt_att_record_check_in_evidence_sn,sdt_att_record_upd_source,sdt_att_record_upd_by_staff)
             OUTPUT inserted.sdt_att_record_sn
             VALUES (@UserId,@SessionSn,@Status,@Eligibility,@PassId,@CreatedAt,@UpdatedAt,
-                @CheckInAt,@CheckOutAt,@Remark,'System_IO','SYSTEM');
+                @CheckInAt,@CheckOutAt,@Remark,@CheckInEvidenceSource,@CheckInEvidenceSn,'System_IO','SYSTEM');
             """, value, ct));
         return (await FindAttendanceAsync(id, ct))!;
     }
@@ -92,6 +95,8 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
                 sdt_att_record_ticket_eligibility_state=@Eligibility,sdt_att_record_ticket_id=@PassId,
                 sdt_att_record_upd_date=@UpdatedAt,sdt_att_record_chk_in_time=@CheckInAt,
                 sdt_att_record_chk_out_time=@CheckOutAt,sdt_att_record_remark=@Remark,
+                sdt_att_record_check_in_evidence_source=@CheckInEvidenceSource,
+                sdt_att_record_check_in_evidence_sn=@CheckInEvidenceSn,
                 sdt_att_record_upd_source='System_IO',sdt_att_record_upd_by_staff='SYSTEM'
             WHERE sdt_att_record_sn=@AttendanceSn AND user_id=@UserId AND cls_scdle_arnge_sn=@SessionSn;
             """, value, ct));
@@ -124,14 +129,45 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
 
     public async Task<IReadOnlyList<ClassGateEvent>> GetEventsAsync(string userId, DateOnly day, CancellationToken ct)
         => (await sql.Connection.QueryAsync<ClassGateEvent>(Command("""
-            SELECT request_id AS RequestId,direction AS Direction,identity_kind AS IdentityKind,
-                outcome AS Outcome,COALESCE(requested_at,device_record_dt) AS RequestedAt,
-                responded_at AS RespondedAt,affects_presence AS AffectsPresence,result_code AS ResultCode
-            FROM dbo.device_record WHERE usr_id=@userId
-                AND (COALESCE(requested_at,device_record_dt)>=@start OR responded_at>=@start)
-                AND COALESCE(requested_at,device_record_dt)<@finish
-            ORDER BY COALESCE(responded_at,requested_at,device_record_dt),device_record_sn;
+            SELECT request_id AS RequestId, direction AS Direction, identity_kind AS IdentityKind,
+                outcome AS Outcome, COALESCE(requested_at,device_record_dt) AS RequestedAt,
+                responded_at AS RespondedAt, affects_presence AS AffectsPresence,
+                result_code AS ResultCode, attendance_sn AS AttendanceSn,
+                admission_kind AS AdmissionKind, CAST('Device' AS VARCHAR(10)) AS EvidenceSource,
+                CAST(device_record_sn AS BIGINT) AS EvidenceSn
+            FROM dbo.device_record
+            WHERE usr_id=@userId AND is_simulated=0 AND (
+                (COALESCE(requested_at,device_record_dt)>=@start
+                 AND COALESCE(requested_at,device_record_dt)<@finish)
+                OR (responded_at>=@start AND responded_at<@finish))
+            UNION ALL
+            SELECT CAST(NULL AS UNIQUEIDENTIFIER),
+                CASE WHEN after_presence='Inside' THEN 1 WHEN after_presence='Outside' THEN 2 ELSE 0 END,
+                CAST('Student' AS VARCHAR(20)), CAST('Succeeded' AS VARCHAR(20)),
+                corrected_at, corrected_at, CAST(1 AS BIT), CAST(NULL AS VARCHAR(60)),
+                attendance_sn, CAST('Manual' AS VARCHAR(20)), CAST('Manual' AS VARCHAR(10)), correction_sn
+            FROM dbo.sdt_presence_correction_log
+            WHERE user_id=@userId AND corrected_at>=@start AND corrected_at<@finish
+            ORDER BY RespondedAt,EvidenceSn;
             """, new { userId, start = day.ToDateTime(TimeOnly.MinValue), finish = day.AddDays(1).ToDateTime(TimeOnly.MinValue) }, ct))).AsList();
+
+    public Task<bool> HadUnclosedEntryBeforeDayAsync(string userId, DateOnly day, CancellationToken ct)
+        => sql.Connection.ExecuteScalarAsync<bool>(Command("""
+            WITH past AS (
+                SELECT direction AS Direction, responded_at AS OccurredAt
+                FROM dbo.device_record
+                WHERE usr_id=@userId AND outcome='Succeeded' AND affects_presence=1
+                  AND is_simulated=0 AND responded_at<@start AND direction IN (1,2)
+                UNION ALL
+                SELECT CASE WHEN after_presence='Inside' THEN 1 ELSE 2 END, corrected_at
+                FROM dbo.sdt_presence_correction_log
+                WHERE user_id=@userId AND corrected_at<@start AND after_presence IN ('Inside','Outside')
+            ), latest AS (
+                SELECT TOP (1) WITH TIES Direction FROM past ORDER BY OccurredAt DESC
+            )
+            SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM latest WHERE Direction=1)
+                THEN 1 ELSE 0 END AS bit);
+            """, new { userId, start = day.ToDateTime(TimeOnly.MinValue) }, ct));
 
     public async Task BindRequestAsync(Guid requestId, string userId, ClassGateContext context, CancellationToken ct)
     {
@@ -142,7 +178,7 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
                 SELECT CAST(CASE WHEN EXISTS (
                     SELECT 1 FROM dbo.sdt_ticket_credit_reservation r WITH (UPDLOCK,HOLDLOCK)
                     WHERE r.reservation_sn=@reservationSn AND r.attendance_sn=@AttendanceSn
-                      AND (@CreatedReservation=0 OR r.gate_request_id=@requestId)
+                      AND (@CreatedReservation=0 OR (r.source_type='GateRequest' AND r.source_key=CONVERT(VARCHAR(36),@requestId)))
                 ) THEN 1 ELSE 0 END AS bit);
                 """, new { reservationSn, context.AttendanceSn, context.CreatedReservation, requestId }, ct));
             if (!valid) throw new InvalidOperationException("Gate reservation does not match its attendance or request.");
@@ -156,6 +192,29 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
             """, new { requestId, userId, context.AttendanceSn, context.ReservationSn,
                 context.Kind, context.CreatedPending, context.CreatedReservation }, ct));
         if (count != 1) throw new InvalidOperationException("Gate request could not be bound to attendance.");
+    }
+
+    public async Task BindExitAsync(Guid requestId, string userId, int attendanceSn, CancellationToken ct)
+    {
+        var count = await sql.Connection.ExecuteAsync(Command("""
+            UPDATE r SET attendance_sn=@attendanceSn,admission_kind='Exit',
+                created_pending=0,created_reservation=0
+            FROM dbo.device_record r
+            INNER JOIN dbo.sdt_att_record a ON a.sdt_att_record_sn=@attendanceSn
+            WHERE r.request_id=@requestId AND r.usr_id=@userId AND r.direction=2
+                AND a.user_id=@userId AND r.outcome='Requested' AND r.attendance_sn IS NULL;
+            """, new { requestId, userId, attendanceSn }, ct));
+        if (count != 1) throw new InvalidOperationException("Exit request could not be bound to attendance.");
+    }
+
+    public async Task BindManualCorrectionAsync(long correctionSn, string userId, int attendanceSn, CancellationToken ct)
+    {
+        var count = await sql.Connection.ExecuteAsync(Command("""
+            UPDATE dbo.sdt_presence_correction_log SET attendance_sn=@attendanceSn
+            WHERE correction_sn=@correctionSn AND user_id=@userId
+                AND (attendance_sn IS NULL OR attendance_sn=@attendanceSn);
+            """, new { correctionSn, userId, attendanceSn }, ct));
+        if (count != 1) throw new InvalidOperationException("Manual correction could not be bound to attendance.");
     }
 
     public async Task<ClassGateContext?> GetRequestContextAsync(Guid requestId, string userId, CancellationToken ct)

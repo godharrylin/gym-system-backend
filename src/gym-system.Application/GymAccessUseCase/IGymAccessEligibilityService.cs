@@ -12,4 +12,6 @@ public interface IGymAccessEligibilityService
     Task<GymAccessEligibilityResult> IdentifyEntryAsync(string? phone, CancellationToken ct = default);
     Task<GymAccessEligibilityResult> CheckEntryAsync(string? phone, CancellationToken ct = default);
     Task<GymAccessEligibilityResult> CheckExitAsync(string? phone, CancellationToken ct = default);
+    Task<GymAccessEligibilityResult> IdentifyEntryByIdAsync(string userId, CancellationToken ct = default);
+    Task<GymAccessEligibilityResult> CheckExitByIdAsync(string userId, CancellationToken ct = default);
 }

@@ -1,4 +1,5 @@
 using gym_system.Api.Contracts.ScheduleRules;
+using gym_system.Application.ScheduleRulesUseCase.Commands;
 using gym_system.Application.ScheduleRulesUseCase.Commands.CreateScheduleRule;
 using gym_system.Application.ScheduleRulesUseCase.Commands.DeleteScheduleRule;
 using gym_system.Application.ScheduleRulesUseCase.Commands.UpdateScheduleRule;
@@ -62,11 +63,11 @@ namespace gym_system.Api.Controllers
         /// 新增排課模板
         /// </summary>
         [HttpPost]
-        public async Task<ActionResult<bool>> CreateScheduleRuleAsync([FromBody] CreateScheduleRuleRequest request, CancellationToken ct)
+        public async Task<ActionResult<ScheduleRuleSaveResult>> CreateScheduleRuleAsync([FromBody] CreateScheduleRuleRequest request, CancellationToken ct)
         {
             if (!TimeSpan.TryParse(request.StartTime, out TimeSpan parsedStartTime))
             {
-                throw new ArgumentException("上課時間格式不正確，請輸入如 14:30 的格式", nameof(request.StartTime));
+                return Ok(new ScheduleRuleSaveResult(false, "上課時間格式不正確，請輸入如 14:30 的格式"));
             }
             var command = new CreateScheduleRuleCommand
             {
@@ -84,7 +85,7 @@ namespace gym_system.Api.Controllers
         /// 更新排課模板
         /// </summary>
         [HttpPost("{ruleSn}")]
-        public async Task<ActionResult<bool>> UpdateScheduleRuleAsync([FromRoute] string ruleSn, [FromBody] UpdateScheduleRuleRequest request, CancellationToken ct)
+        public async Task<ActionResult<ScheduleRuleSaveResult>> UpdateScheduleRuleAsync([FromRoute] string ruleSn, [FromBody] UpdateScheduleRuleRequest request, CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(ruleSn))
             {
@@ -93,7 +94,7 @@ namespace gym_system.Api.Controllers
 
             if (!TimeSpan.TryParse(request.StartTime, out TimeSpan parsedStartTime))
             {
-                throw new ArgumentException("上課時間格式不正確，請輸入如 14:30 的格式", nameof(request.StartTime));
+                return Ok(new ScheduleRuleSaveResult(false, "上課時間格式不正確，請輸入如 14:30 的格式"));
             }
 
             var command = new UpdateScheduleRuleCommand

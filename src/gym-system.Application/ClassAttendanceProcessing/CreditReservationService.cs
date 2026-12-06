@@ -12,12 +12,12 @@ public sealed record ReserveCreditResult(CreditReservation Reservation, bool Cre
 public sealed class CreditReservationService(ICreditReservationRepository reservations, ITicketPassRepository passes)
 {
     public async Task<ReserveCreditResult> ReserveAsync(string studentId, int attendanceSn, int passSn,
-        string operationKey, DateTime at, Guid? gateRequestId = null, long? processingItemSn = null,
+        string operationKey, DateTime at, string sourceType, string sourceKey,
         long? previousReservationSn = null, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(studentId);
         var candidate = CreditReservation.Reserve(attendanceSn, passSn, operationKey, at,
-            gateRequestId, processingItemSn, previousReservationSn);
+            sourceType, sourceKey, previousReservationSn);
 
         await passes.LockOwnerAsync(studentId, ct);
         var pass = await reservations.LockPassAsync(studentId, passSn, ct)
@@ -29,7 +29,7 @@ public sealed class CreditReservationService(ICreditReservationRepository reserv
         if (existing is not null)
         {
             if (existing.AttendanceSn != attendanceSn || existing.PassSn != passSn
-                || existing.GateRequestId != gateRequestId || existing.ProcessingItemSn != processingItemSn
+                || existing.SourceType != sourceType || existing.SourceKey != sourceKey
                 || existing.PreviousReservationSn != previousReservationSn)
                 throw new InvalidOperationException("相同冪等鍵不能用於不同占用內容。");
             // Returning history does not grant entry. In particular, Released must not be revived.
