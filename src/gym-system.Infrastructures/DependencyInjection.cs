@@ -100,6 +100,7 @@ namespace gym_system.Infrastructures
             services.AddScoped<IUserRoleRepository, SqlUserRoleRepository>();
             services.AddScoped<ICourseRepository, SqlCourseRepository>();
             services.AddScoped<IInstructorQueryService, DapperGetInstructorsQueryService>();
+            services.AddScoped<IInstructorHistoryQuery, DapperInstructorHistoryQuery>();
             services.AddScoped<ISqlSession, SqlSession>();
             services.AddScoped<IScheduleRuleRepository, SqlScheduleRuleRepository>();
             services.AddScoped<IScheduleSessionRepository, SqlScheduleSessionRepository>();
