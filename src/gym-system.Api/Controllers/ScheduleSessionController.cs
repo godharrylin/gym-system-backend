@@ -34,6 +34,12 @@ namespace gym_system.Api.Controllers
         }
 
 
+        [HttpGet("{id}/attendees")]
+        public async Task<IActionResult> GetAttendeesAsync(string id,
+            [FromServices] gym_system.Application.ScheduleSessionsUseCase.Queries.ISessionAttendeesQuery query,
+            CancellationToken ct)
+            => Ok(await query.GetAsync(id, ct));
+
         [HttpPost]
         public async Task<ActionResult<bool>> CreateScheduleSessionAsync([FromBody] ScheduleSessionRequest req, CancellationToken ct)
         {

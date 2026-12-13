@@ -76,6 +76,8 @@ namespace gym_system.Infrastructures
                 gym_system.Infrastructures.Queries.Students.DapperStudentMemberListQueryService>();
             services.AddScoped<gym_system.Application.MembersUseCase.Queries.IStudentAttendanceHistoryQuery,
                 gym_system.Infrastructures.Queries.Students.DapperStudentAttendanceHistoryQuery>();
+            services.AddScoped<gym_system.Application.ScheduleSessionsUseCase.Queries.ISessionAttendeesQuery,
+                Queries.ScheduleSessions.DapperSessionAttendeesQuery>();
             services.AddCommonInfrastructure();
             services.AddScoped<IUnitOfWork, SqlUnitOfWork>();
 
