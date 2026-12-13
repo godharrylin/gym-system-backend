@@ -12,7 +12,7 @@ namespace gym_system.Api.Controllers;
 [Authorize(Roles = "Admin")]
 public sealed class DeviceTestsController(
     SendDeviceTestCommandHandler handler, GetDeviceTestStatusHandler statusHandler,
-    ILogger<DeviceTestsController> logger) : ControllerBase
+    ILogger<DeviceTestsController> logger, IDeviceTestLog log) : ControllerBase
 {
     [HttpGet("status")]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
@@ -81,7 +81,11 @@ public sealed class DeviceTestsController(
         bool? simulated = null;
         try
         {
-            var result = await handler.Handle(request.Direction, ct);
+            var header = Request.Headers["Idempotency-Key"].ToString();
+            var requestId = Guid.NewGuid();
+            if (header.Length > 0 && !Guid.TryParse(header, out requestId))
+                throw new DeviceCommandException("INVALID_DEVICE_REQUEST", "操作識別碼無效。", 400);
+            var result = await handler.HandleLogged(request.Direction, requestId, operatorId, log, ct);
             simulated = result.IsSimulated;
             outcome = result.Code;
             if (!result.Succeeded) return ResultError(result, traceId);

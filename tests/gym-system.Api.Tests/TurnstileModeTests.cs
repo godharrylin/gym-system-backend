@@ -115,7 +115,7 @@ public sealed class TurnstileModeTests
     {
         var settings = new TurnstileSettings { DeviceTestEnabled = true };
         var gate = new DeviceTestCommandGate();
-        return new(new(client, settings, gate), new(client, settings, gate), NullLogger<DeviceTestsController>.Instance)
+        return new(new(client, settings, gate), new(client, settings, gate), NullLogger<DeviceTestsController>.Instance, new DeviceTestTests.TestLog())
         {
             ControllerContext = new() { HttpContext = new DefaultHttpContext
             {

@@ -180,7 +180,7 @@ public sealed class DeviceTestTests
     public async Task ControllerReturnsTraceIdAndMissingOperatorDoesNotDispatch()
     {
         var client = new StubClient();
-        var controller = new DeviceTestsController(new(client, new(), new()), new(client, new(), new()), NullLogger<DeviceTestsController>.Instance)
+        var controller = new DeviceTestsController(new(client, new(), new()), new(client, new(), new()), NullLogger<DeviceTestsController>.Instance, new TestLog())
         { ControllerContext = new() { HttpContext = new DefaultHttpContext { TraceIdentifier = "test-trace" } } };
         var result = Assert.IsType<ObjectResult>(await controller.OpenDoor(new() { Direction = "Entry" }, default));
         Assert.Equal(403, result.StatusCode);
@@ -192,6 +192,11 @@ public sealed class DeviceTestTests
     }
 
     private static TurnstileSettings Enabled(int seconds = 5) => new() { DeviceTestEnabled = true, TimeoutSeconds = seconds };
+    internal sealed class TestLog : IDeviceTestLog
+    {
+        public Task<bool> TryStartAsync(Guid requestId, int direction, string operatorId, bool simulated, CancellationToken ct) => Task.FromResult(true);
+        public Task FinishAsync(Guid requestId, string outcome, string code) => Task.CompletedTask;
+    }
     [Fact]
     public async Task StatusQueryUsesReadOnlyCommandAndStripsHistory()
     {
@@ -302,7 +307,7 @@ public sealed class DeviceTestTests
     {
         var client = new StubClient();
         var gate = new DeviceTestCommandGate();
-        var controller = new DeviceTestsController(new(client, Enabled(), gate), new(client, Enabled(), gate), NullLogger<DeviceTestsController>.Instance)
+        var controller = new DeviceTestsController(new(client, Enabled(), gate), new(client, Enabled(), gate), NullLogger<DeviceTestsController>.Instance, new TestLog())
         { ControllerContext = new() { HttpContext = new DefaultHttpContext { TraceIdentifier = "status-trace" } } };
         var rejected = Assert.IsType<ObjectResult>(await controller.GetStatus(default));
         Assert.Equal(403, rejected.StatusCode);
