@@ -72,6 +72,7 @@ namespace gym_system.Infrastructures
                 ClassAttendanceProcessing.SqlManualPresenceCorrectionRepository>();
             services.AddScoped<IGateDeviceRepository, Devices.SqlGateDeviceRepository>();
             services.AddScoped<gym_system.Application.DevicesUseCase.IAttendanceLogQuery, Devices.SqlAttendanceLog>();
+            services.AddScoped<gym_system.Application.Dashboard.IDashboardRevenueQuery, Queries.Dashboard.DapperDashboardRevenueQuery>();
             services.AddScoped<gym_system.Application.DevicesUseCase.IDeviceTestLog, Devices.SqlAttendanceLog>();
             services.AddScoped<IGatePassageRepository, Devices.SqlGatePassageRepository>();
             services.AddScoped<gym_system.Application.MembersUseCase.Queries.GetStudentMemberList.IStudentMemberListQueryService,
