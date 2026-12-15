@@ -57,6 +57,20 @@ public sealed class GatePassageService(
         var prior = await passages.FindByRequestIdAsync(requestId, ct);
         if (prior is not null) return ReplayFor(operation, prior);
 
+        if (!commandGate.TryEnter())
+            return RejectWithoutRecord(requestId, operation, "DEVICE_BUSY",
+                "三叉機正在處理另一筆進出場，請稍候。");
+
+        try
+        {
+            return await ProcessPassageAsync(operation, requestId, phone, ct);
+        }
+        finally { commandGate.Exit(TimeSpan.FromSeconds(3)); }
+    }
+
+    private async Task<GatePassageResult> ProcessPassageAsync(Operation operation, Guid requestId,
+        string? phone, CancellationToken ct)
+    {
         var check = operation.Manual
             ? operation.Direction == GateDirection.Entry
                 ? await eligibility.IdentifyEntryByIdAsync(operation.StudentId!, ct)
@@ -122,11 +136,6 @@ public sealed class GatePassageService(
             return await FinishAsync(operation, check, requestId, "Denied", preparation.Code, preparation.Message,
                 false, false, false, clock.Now(), null, ct);
 
-        if (!commandGate.TryEnter())
-            return await FinishAsync(operation, check, requestId, "Failed", "DEVICE_BUSY",
-                "三叉機正在處理另一筆指令，請稍後再試。", false, false, false,
-                clock.Now(), null, ct);
-
         try
         {
             // Revalidate immediately before dispatch. Never hold a database transaction over the network call.
@@ -155,7 +164,6 @@ public sealed class GatePassageService(
                 "Client/server cancellation after dispatch; result unknown.", CancellationToken.None);
             throw;
         }
-        finally { commandGate.Exit(); }
     }
 
     private async Task<GatePassageResult> FinishAsync(

@@ -43,9 +43,45 @@ public sealed record ControllerStatusSnapshot(int ControllerSN, string Controlle
     IReadOnlyDictionary<string, string> DoorStates);
 
 // One process, one configured controller. No queuing and no distributed locking.
-public sealed class DeviceTestCommandGate
+public sealed class DeviceTestCommandGate(TimeProvider? time = null)
 {
-    private int busy;
-    public bool TryEnter() => Interlocked.CompareExchange(ref busy, 1, 0) == 0;
-    public void Exit() => Interlocked.Exchange(ref busy, 0);
+    private readonly TimeProvider clock = time ?? TimeProvider.System;
+    private readonly object sync = new();
+    private bool busy;
+    private long releasedAt;
+    private TimeSpan cooldown;
+
+    private TimeSpan Remaining => cooldown - clock.GetElapsedTime(releasedAt);
+
+    public (string State, DateTimeOffset? AvailableAt) Status()
+    {
+        lock (sync)
+        {
+            if (busy) return ("Processing", null);
+            var remaining = Remaining;
+            return remaining > TimeSpan.Zero ? ("Cooldown", clock.GetUtcNow() + remaining) : ("Ready", null);
+        }
+    }
+
+    public bool TryEnter()
+    {
+        lock (sync)
+        {
+            if (busy || Remaining > TimeSpan.Zero) return false;
+            busy = true;
+            return true;
+        }
+    }
+
+    public void Exit() => Exit(TimeSpan.Zero);
+
+    public void Exit(TimeSpan cooldown)
+    {
+        lock (sync)
+        {
+            releasedAt = clock.GetTimestamp();
+            this.cooldown = cooldown;
+            busy = false;
+        }
+    }
 }

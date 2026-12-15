@@ -16,6 +16,18 @@ namespace gym_system.Api.Controllers;
 public sealed class GatePassagesController(
     GateDeviceService devices, GatePassageService passages) : ControllerBase
 {
+    [HttpGet("status")]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public async Task<IActionResult> Status([FromServices] gym_system.Application.DevicesUseCase.DeviceTestCommandGate gate,
+        CancellationToken ct)
+    {
+        var sessionId = GateDeviceAuthentication.GetSessionId(User);
+        if (sessionId is null || await devices.FindValidAsync(sessionId.Value, ct) is null)
+            return Unauthorized(Error("DEVICE_UNAUTHORIZED", "裝置授權已失效或被取代。"));
+        var status = gate.Status();
+        return Ok(new { status.State, status.AvailableAt });
+    }
+
     [HttpPost]
     public async Task<IActionResult> Execute(GatePassageRequest request, CancellationToken ct)
     {

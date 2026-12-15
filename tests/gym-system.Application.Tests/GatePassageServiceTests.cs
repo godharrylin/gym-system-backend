@@ -12,6 +12,39 @@ namespace gym_system.Application.Tests;
 
 public sealed class GatePassageServiceTests
 {
+    private sealed class GateTime : TimeProvider
+    {
+        public long Ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Ticks;
+    }
+
+    [Fact]
+    public async Task TwoDevicesShareProcessingAndThreeSecondsAfterCompletion()
+    {
+        var time = new GateTime();
+        var gate = new DeviceTestCommandGate(time);
+        var first = new Fixture(GateDirection.Exit);
+        var second = new Fixture(GateDirection.Exit);
+        var reply = new TaskCompletionSource<TurnstileCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.Turnstile.Pending = reply.Task;
+        var processing = first.Execute(gate: gate);
+        Assert.Equal(1, first.Turnstile.Calls);
+        time.Ticks += TimeSpan.FromSeconds(8).Ticks;
+        Assert.Equal("Processing", gate.Status().State);
+        Assert.Equal("DEVICE_BUSY", (await second.Execute(gate: gate)).Code);
+        reply.SetResult(TurnstileCommandResult.Accepted(false));
+        Assert.True((await processing).Succeeded);
+        time.Ticks += TimeSpan.FromMilliseconds(2999).Ticks;
+        Assert.Equal("Cooldown", gate.Status().State);
+        Assert.Equal("DEVICE_BUSY", (await second.Execute(gate: gate)).Code);
+        Assert.Null(second.Records.Current);
+        Assert.Equal(0, second.Turnstile.Calls);
+        time.Ticks += TimeSpan.FromMilliseconds(1).Ticks;
+        Assert.Equal("Ready", gate.Status().State);
+        Assert.True((await second.Execute(gate: gate)).Succeeded);
+    }
+
     [Fact]
     public async Task ManualStudentEntryUsesSharedRulesRecordsAdminAndReplaysWithoutAnotherCommand()
     {
@@ -281,11 +314,11 @@ public sealed class GatePassageServiceTests
             device = new(new(1, direction == GateDirection.Entry ? "ENTRY_MAIN" : "EXIT_MAIN", "gate",
                 direction, true, id), new(id, 1, "Active", Now, null));
         }
-        public Task<GatePassageResult> Execute(Guid? id = null)
+        public Task<GatePassageResult> Execute(Guid? id = null, DeviceTestCommandGate? gate = null)
         {
             var service = new GatePassageService(Eligibility, new DeviceRepository(device), Records, Profiles, Work,
                 new FakeClock(), Turnstile, new TurnstileSettings { EntryDoorNo = 1, ExitDoorNo = 2 },
-                new DeviceTestCommandGate(), NullLogger<GatePassageService>.Instance, Classes);
+                gate ?? new DeviceTestCommandGate(), NullLogger<GatePassageService>.Instance, Classes);
             return service.ExecuteAsync(device, id ?? Guid.NewGuid(), "0912345678", default);
         }
         public Task<GatePassageResult> ExecuteManual(Guid? id = null, string user = "U1", string admin = "ADMIN", GateDirection? direction = null)
@@ -355,10 +388,11 @@ public sealed class GatePassageServiceTests
     {
         public Func<bool> IsTransactionOpen = () => false;
         public int Calls, LastDoor;
+        public Task<TurnstileCommandResult>? Pending;
         public bool Cancel;
         public TurnstileCommandResult Result = TurnstileCommandResult.Accepted(false);
         public Task<TurnstileCommandResult> OpenDoorAsync(int controllerSN, int doorNo, CancellationToken ct)
-        { Assert.False(IsTransactionOpen()); Calls++; LastDoor = doorNo; if (Cancel) throw new OperationCanceledException(); return Task.FromResult(Result); }
+        { Assert.False(IsTransactionOpen()); Calls++; LastDoor = doorNo; if (Cancel) throw new OperationCanceledException(); return Pending ?? Task.FromResult(Result); }
         public Task<TurnstileCommandResult> QueryStatusAsync(int controllerSN, CancellationToken ct) => throw new NotSupportedException();
     }
 
