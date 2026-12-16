@@ -191,7 +191,8 @@ namespace gym_system.Infrastructures
                     Status = newSession.Status.ToString(),
                     newSession.IsFree,
                     newSession.Source,
-                    newSession.RuleSn
+                    newSession.RuleSn,
+                    BufferTime = BUFFER_TIME
                 },
                 transaction: _session.Transaction,
                 cancellationToken: ct
