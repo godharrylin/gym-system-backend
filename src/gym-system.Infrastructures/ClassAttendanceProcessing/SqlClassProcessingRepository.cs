@@ -68,6 +68,49 @@ internal sealed class SqlClassProcessingRepository(ISqlSession sql) : IClassProc
         return row;
     }
 
+    public async Task MarkJobNeedsReviewAsync(long jobSn, Guid token, string code, string message, DateTime now, CancellationToken ct)
+    {
+        if (code is not ("SESSION_MISSING" or "SESSION_SNAPSHOT_MISMATCH")
+            || string.IsNullOrWhiteSpace(message) || message.Length > 1000)
+            throw new ArgumentException("Invalid class job integrity review.");
+        var count = await sql.Connection.ExecuteAsync(Command("""
+            UPDATE dbo.class_processing_job
+            SET processing_state='NeedsReview', lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL,
+                next_attempt_at=NULL, completed_at=NULL, last_error_code=@code,
+                last_error_message=@message, updated_at=@now
+            WHERE job_sn=@jobSn AND lease_token=@token AND processing_state='Running'
+                AND lease_expires_at>@now;
+            """, new { jobSn, token, code, message, now }, ct));
+        if (count != 1) throw new InvalidOperationException("Class job lease expired or was replaced before review.");
+    }
+
+    public Task<ClassJobIntegrityReview?> GetSessionIntegrityReviewAsync(int sessionSn, CancellationToken ct)
+        => sql.Connection.QueryFirstOrDefaultAsync<ClassJobIntegrityReview>(Command("""
+            SELECT TOP (1) last_error_code AS Code, last_error_message AS Message
+            FROM dbo.class_processing_job
+            WHERE cls_scdle_arnge_sn=@sessionSn AND processing_state='NeedsReview'
+                AND last_error_code IN ('SESSION_MISSING','SESSION_SNAPSHOT_MISMATCH')
+            ORDER BY CASE phase WHEN 'A' THEN 0 ELSE 1 END, job_sn;
+            """, new { sessionSn }, ct));
+
+    public async Task<bool> DeferTransientJobAsync(long jobSn, DateTime now, CancellationToken ct)
+    {
+        var count = await sql.Connection.ExecuteAsync(Command("""
+            UPDATE dbo.class_processing_job
+            SET processing_state='Failed', lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL,
+                completed_at=NULL, processing_attempts=processing_attempts+1,
+                first_started_at=COALESCE(first_started_at,@now), last_started_at=@now,
+                next_attempt_at=DATEADD(SECOND,60,@now), updated_at=@now,
+                last_error_code='CLASS_JOB_TRANSIENT_FAILURE',
+                last_error_message=N'工作初始化遇到暫時性資料庫錯誤；已延後重試，請查系統日誌。'
+            WHERE job_sn=@jobSn AND scheduled_at<@now
+              AND ((processing_state IN ('Pending','Waiting','Failed')
+                    AND (next_attempt_at IS NULL OR next_attempt_at<=@now))
+                   OR (processing_state='Running' AND lease_expires_at<=@now));
+            """, new { jobSn, now }, ct));
+        return count == 1;
+    }
+
     public async Task<IReadOnlyList<ClassWorkItem>> EnsureItemsAsync(long jobSn, IReadOnlyList<string> users, DateTime now, CancellationToken ct)
     {
         foreach (var user in users.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))

@@ -1,6 +1,7 @@
 namespace gym_system.Domain.ClassAttendanceProcessing;
 
 public sealed record SettlementProgress(string State, string? Code, string? Message, bool Running);
+public sealed record ClassJobIntegrityReview(string Code, string Message);
 
 public interface IClassProcessingRepository
 {
@@ -8,6 +9,9 @@ public interface IClassProcessingRepository
     Task<IReadOnlyList<long>> GetDueJobsAsync(DateTime now, CancellationToken ct);
     Task<ClassWorkJob?> TryLeaseAsync(long jobSn, Guid token, string owner, DateTime now, CancellationToken ct);
     Task<ClassWorkJob> VerifyAndRenewLeaseAsync(long jobSn, Guid token, DateTime now, CancellationToken ct);
+    Task MarkJobNeedsReviewAsync(long jobSn, Guid token, string code, string message, DateTime now, CancellationToken ct);
+    Task<bool> DeferTransientJobAsync(long jobSn, DateTime now, CancellationToken ct);
+    Task<ClassJobIntegrityReview?> GetSessionIntegrityReviewAsync(int sessionSn, CancellationToken ct);
     Task<IReadOnlyList<ClassWorkItem>> EnsureItemsAsync(long jobSn, IReadOnlyList<string> users, DateTime now, CancellationToken ct);
     Task<ClassWorkItem?> BeginItemAsync(ClassWorkItem original, DateTime now, CancellationToken ct);
     Task<SettlementProgress?> GetSettlementProgressAsync(long itemSn, string userId, DateTime now, CancellationToken ct);

@@ -18,6 +18,79 @@ namespace gym_system.Api.Tests;
 public sealed class CreditReservationSqlTests
 {
     [SqlServerFact]
+    public async Task MissingSessionJobIsReviewedOnceAndDoesNotBlockAnotherDueJob()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        var originalNow = f.Now;
+        long orphanJob = 0;
+        using var c = f.Tickets.Open();
+        try
+        {
+            var missingSession = await c.ExecuteScalarAsync<int>(
+                "SELECT MAX(cls_scdle_arnge_sn) + 100000 FROM dbo.cls_scdle_arnge");
+            Assert.Equal(0, await c.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*) FROM dbo.cls_scdle_arnge WHERE cls_scdle_arnge_sn=@missingSession", new { missingSession }));
+            orphanJob = await c.ExecuteScalarAsync<long>("""
+                INSERT dbo.class_processing_job
+                    (cls_scdle_arnge_sn,phase,processing_state,class_start_at,class_end_at,
+                     instructor_id,scheduled_at,created_at,updated_at)
+                OUTPUT inserted.job_sn
+                VALUES (@missingSession,'A','Pending',@start,@endAt,@Student,@scheduled,@now,@now);
+                """, new { missingSession, start = originalNow.AddMinutes(-20),
+                    endAt = originalNow.AddMinutes(40), scheduled = originalNow.AddMinutes(-10),
+                    f.Student, now = originalNow });
+            f.Tickets.Clock.Value = originalNow.AddMinutes(6);
+            Assert.Equal(1, await f.RunCoordinator());
+            Assert.Equal("NeedsReview", await c.ExecuteScalarAsync<string>(
+                "SELECT processing_state FROM dbo.class_processing_job WHERE job_sn=@orphanJob", new { orphanJob }));
+            Assert.Equal("SESSION_MISSING", await c.ExecuteScalarAsync<string>(
+                "SELECT last_error_code FROM dbo.class_processing_job WHERE job_sn=@orphanJob", new { orphanJob }));
+            Assert.Equal(0, await c.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*) FROM dbo.class_processing_item WHERE job_sn=@orphanJob", new { orphanJob }));
+            Assert.NotEqual("Pending", await c.ExecuteScalarAsync<string>(
+                "SELECT processing_state FROM dbo.class_processing_job WHERE job_sn=@job", new { job = f.Contexts[0].Job }));
+            Assert.Equal(0, await f.RunCoordinator());
+            Assert.Equal(1, await c.ExecuteScalarAsync<int>(
+                "SELECT processing_attempts FROM dbo.class_processing_job WHERE job_sn=@orphanJob", new { orphanJob }));
+        }
+        finally
+        {
+            if (orphanJob != 0)
+                await c.ExecuteAsync("DELETE dbo.class_processing_job WHERE job_sn=@orphanJob AND instructor_id=@Student",
+                    new { orphanJob, f.Student });
+        }
+    }
+
+    [SqlServerFact]
+    public async Task SnapshotMismatchStopsAutomaticWorkAndShowsMaintenanceReasonAtGate()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        var originalNow = f.Now;
+        using var c = f.Tickets.Open();
+        await c.ExecuteAsync("""
+            UPDATE dbo.cls_scdle_arnge
+            SET cls_scdle_arnge_st=DATEADD(MINUTE,-1,cls_scdle_arnge_st),
+                cls_scdle_arnge_et=DATEADD(MINUTE,-1,cls_scdle_arnge_et)
+            WHERE cls_scdle_arnge_sn=@session AND class_name=@Marker;
+            """, new { session = f.Contexts[0].Session, f.Tickets.Marker });
+        f.Tickets.Clock.Value = originalNow.AddMinutes(6);
+        Assert.Equal(0, await f.RunCoordinator());
+        Assert.Equal("NeedsReview", await c.ExecuteScalarAsync<string>(
+            "SELECT processing_state FROM dbo.class_processing_job WHERE job_sn=@job", new { job = f.Contexts[0].Job }));
+        Assert.Equal("SESSION_SNAPSHOT_MISMATCH", await c.ExecuteScalarAsync<string>(
+            "SELECT last_error_code FROM dbo.class_processing_job WHERE job_sn=@job", new { job = f.Contexts[0].Job }));
+        Assert.Equal("Pending", await c.ExecuteScalarAsync<string>(
+            "SELECT sdt_att_record_status FROM dbo.sdt_att_record WHERE sdt_att_record_sn=@attendance",
+            new { attendance = f.Contexts[0].Attendance }));
+        Assert.Equal("CLASS_SESSION_REVIEW", (await f.Prepare(Guid.NewGuid())).Code);
+        Assert.Equal(0, await f.RunCoordinator());
+        Assert.Equal(1, await c.ExecuteScalarAsync<int>(
+            "SELECT processing_attempts FROM dbo.class_processing_job WHERE job_sn=@job", new { job = f.Contexts[0].Job }));
+    }
+
+    [SqlServerFact]
     public async Task ManualGateRecordsRealOperatorWithoutDeviceSessionAndUsesNormalReservationAndA()
     {
         await using var f = new Fixture();

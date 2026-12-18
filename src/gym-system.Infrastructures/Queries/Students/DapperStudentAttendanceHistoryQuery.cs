@@ -19,12 +19,30 @@ internal sealed class DapperStudentAttendanceHistoryQuery(ISqlConnectionFactory 
                    a.sdt_att_record_chk_out_time AS CheckOutAt,
                    a.sdt_att_record_ticket_id AS TicketId,
                    COALESCE(k.ticket_plan_kind_cname, oi.order_items_name) AS TicketName,
-                   ai.processing_state AS ConfirmationState,
-                   ai.result_code AS ConfirmationCode,
-                   ai.result_message AS ConfirmationMessage,
-                   bi.processing_state AS SettlementState,
-                   bi.result_code AS SettlementCode,
-                   bi.result_message AS SettlementMessage
+                   CASE WHEN aj.processing_state='NeedsReview'
+                             AND aj.last_error_code IN ('SESSION_MISSING','SESSION_SNAPSHOT_MISMATCH')
+                             AND (ai.processing_state IS NULL OR ai.processing_state NOT IN ('Completed','Skipped'))
+                        THEN 'NeedsReview' ELSE ai.processing_state END AS ConfirmationState,
+                   CASE WHEN aj.processing_state='NeedsReview'
+                             AND aj.last_error_code IN ('SESSION_MISSING','SESSION_SNAPSHOT_MISMATCH')
+                             AND (ai.processing_state IS NULL OR ai.processing_state NOT IN ('Completed','Skipped'))
+                        THEN aj.last_error_code ELSE ai.result_code END AS ConfirmationCode,
+                   CASE WHEN aj.processing_state='NeedsReview'
+                             AND aj.last_error_code IN ('SESSION_MISSING','SESSION_SNAPSHOT_MISMATCH')
+                             AND (ai.processing_state IS NULL OR ai.processing_state NOT IN ('Completed','Skipped'))
+                        THEN N'場次資料待維運處理，請洽工作人員。' ELSE ai.result_message END AS ConfirmationMessage,
+                   CASE WHEN bj.processing_state='NeedsReview'
+                             AND bj.last_error_code IN ('SESSION_MISSING','SESSION_SNAPSHOT_MISMATCH')
+                             AND (bi.processing_state IS NULL OR bi.processing_state NOT IN ('Completed','Skipped'))
+                        THEN 'NeedsReview' ELSE bi.processing_state END AS SettlementState,
+                   CASE WHEN bj.processing_state='NeedsReview'
+                             AND bj.last_error_code IN ('SESSION_MISSING','SESSION_SNAPSHOT_MISMATCH')
+                             AND (bi.processing_state IS NULL OR bi.processing_state NOT IN ('Completed','Skipped'))
+                        THEN bj.last_error_code ELSE bi.result_code END AS SettlementCode,
+                   CASE WHEN bj.processing_state='NeedsReview'
+                             AND bj.last_error_code IN ('SESSION_MISSING','SESSION_SNAPSHOT_MISMATCH')
+                             AND (bi.processing_state IS NULL OR bi.processing_state NOT IN ('Completed','Skipped'))
+                        THEN N'場次資料待維運處理，請洽工作人員。' ELSE bi.result_message END AS SettlementMessage
             FROM dbo.sdt_att_record a
             INNER JOIN dbo.cls_scdle_arnge c ON c.cls_scdle_arnge_sn = a.cls_scdle_arnge_sn
             LEFT JOIN dbo.sdt_ticket_pass p ON p.pass_id = a.sdt_att_record_ticket_id

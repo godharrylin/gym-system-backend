@@ -41,16 +41,49 @@ public sealed class ClassProcessingCoordinator(IClassAttendanceRepository attend
                 await attendance.LockCalendarAsync(ct);
                 job = await work.TryLeaseAsync(id, token, owner, clock.Now(), ct);
                 if (job is null) { await unitOfWork.CommitAsync(ct); continue; }
-                var course = await attendance.LockSessionAsync(job.SessionSn, ct)
-                    ?? throw new InvalidOperationException("Class work references a missing session.");
-                if (course.StartAt != job.StartAt || course.EndAt != job.EndAt)
-                    throw new InvalidOperationException("Class work snapshot differs from the actual session.");
+                var course = await attendance.LockSessionAsync(job.SessionSn, ct);
+                if (course is null || course.StartAt != job.StartAt || course.EndAt != job.EndAt)
+                {
+                    var code = course is null ? "SESSION_MISSING" : "SESSION_SNAPSHOT_MISMATCH";
+                    var message = course is null
+                        ? $"JobSn={job.JobSn} SessionSn={job.SessionSn} Phase={job.Phase} JobStart={job.StartAt:O} JobEnd={job.EndAt:O}; session missing."
+                        : $"JobSn={job.JobSn} SessionSn={job.SessionSn} Phase={job.Phase} JobStart={job.StartAt:O} JobEnd={job.EndAt:O} SessionStart={course.StartAt:O} SessionEnd={course.EndAt:O}.";
+                    await work.MarkJobNeedsReviewAsync(id, token, code, message, clock.Now(), ct);
+                    await unitOfWork.CommitAsync(ct);
+                    logger.LogWarning("Class job requires integrity review. JobSn={JobSn} SessionSn={SessionSn} Phase={Phase} Code={Code} JobStart={JobStart} JobEnd={JobEnd} SessionStart={SessionStart} SessionEnd={SessionEnd}",
+                        id, job.SessionSn, job.Phase, code, job.StartAt, job.EndAt, course?.StartAt, course?.EndAt);
+                    continue;
+                }
                 var candidates = await attendance.GetCandidatesAsync(job.SessionSn, DateOnly.FromDateTime(job.StartAt), ct,
                     includeGateHistory: job.Phase == "A");
                 items = await work.EnsureItemsAsync(id, candidates, clock.Now(), ct);
                 await unitOfWork.CommitAsync(ct);
             }
-            catch { await unitOfWork.RollbackAsync(CancellationToken.None); throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                await unitOfWork.RollbackAsync(CancellationToken.None);
+                throw;
+            }
+            catch (Exception error)
+            {
+                await unitOfWork.RollbackAsync(CancellationToken.None);
+                if (!errors.IsTransient(error)) throw;
+                await unitOfWork.BeginAsync(ct);
+                try
+                {
+                    await attendance.LockCalendarAsync(ct);
+                    var deferred = await work.DeferTransientJobAsync(id, clock.Now(), ct);
+                    await unitOfWork.CommitAsync(ct);
+                    if (deferred)
+                        logger.LogWarning(error, "Class job initialization deferred after transient failure. JobSn={JobSn}", id);
+                    continue;
+                }
+                catch
+                {
+                    await unitOfWork.RollbackAsync(CancellationToken.None);
+                    throw;
+                }
+            }
 
             foreach (var candidate in items.Where(x => x.State is not ("Completed" or "Skipped" or "NeedsReview")))
             {

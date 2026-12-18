@@ -46,9 +46,14 @@ public sealed class ClassAdmissionService(IClassAttendanceRepository attendance,
             existing.Select(x => new AttendancePermit(x.SessionSn, x.Status is "CheckIn" or "CheckOut", x.Eligibility == "Eligible")).ToArray());
         if (!decision.Allowed)
         {
-            if (existing.Any(x => x.Status == "Pending" && courses.Any(c => c.SessionSn == x.SessionSn
-                && now > c.CutoffAt && now <= c.ReturnUntil)))
+            var pendingCourse = courses.FirstOrDefault(c => now > c.CutoffAt && now <= c.ReturnUntil
+                && existing.Any(x => x.SessionSn == c.SessionSn && x.Status == "Pending"));
+            if (pendingCourse is not null)
+            {
+                if (await work.GetSessionIntegrityReviewAsync(pendingCourse.SessionSn, ct) is not null)
+                    return new(false, "CLASS_SESSION_REVIEW", "場次資料待維運處理，請洽工作人員。");
                 return new(false, "CLASS_CONFIRMATION_PENDING", "此堂出席確認中，請稍後再試或洽工作人員。");
+            }
             return new(false, decision.Code, "目前不在可進場或回場的課程時段。");
         }
         var course = decision.Session!;
@@ -56,6 +61,8 @@ public sealed class ClassAdmissionService(IClassAttendanceRepository attendance,
             return new(false, "CLASS_GATE_RESULT_REVIEW", "先前進出結果尚未確認，請洽工作人員。");
         await attendance.EnsureJobsAsync(course, now, ct);
         var row = existing.SingleOrDefault(x => x.SessionSn == course.SessionSn);
+        if (await work.GetSessionIntegrityReviewAsync(course.SessionSn, ct) is not null)
+            return new(false, "CLASS_SESSION_REVIEW", "場次資料待維運處理，請洽工作人員。");
         if (row?.Status == "NeedsReview") return new(false, "CLASS_ATTENDANCE_REVIEW", "此堂出席仍待確認，請洽工作人員。");
 
         if (decision.Kind == ClassAdmissionKind.Return)
