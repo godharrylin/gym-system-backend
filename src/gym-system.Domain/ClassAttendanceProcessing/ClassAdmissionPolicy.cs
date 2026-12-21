@@ -27,10 +27,19 @@ public static class ClassAdmissionPolicy
             || courses.Select(x => x.SessionSn).Distinct().Count() != courses.Length)
             return new(false, "CLASS_SCHEDULE_INVALID");
         for (var i = 1; i < courses.Length; i++)
-            if (courses[i].StartAt < courses[i - 1].EndAt.AddMinutes(10))
+            if (courses[i].StartAt < courses[i - 1].EndAt.AddMinutes(gym_system.Domain.Entities.ScheduleRules.ScheduleRule.ChangeoverMinutes))
                 return new(false, "CLASS_SCHEDULE_CONFLICT");
 
-        // An existing eligible attendance takes precedence over pre-enrolment in the next course.
+        for (var i = 1; i < courses.Length; i++)
+        {
+            var previous = courses[i - 1];
+            var next = courses[i];
+            if (next.StartAt > previous.ReturnUntil || now < previous.EndAt) continue;
+            if (now < next.StartAt)
+                return new(true, "CLASS_PREENTRY_ALLOWED", next, ClassAdmissionKind.PreEntry);
+            if (now <= next.CutoffAt && now < next.EndAt)
+                return new(true, "CLASS_ENTRY_ALLOWED", next, ClassAdmissionKind.RegularEntry);
+        }
         var returns = courses.Where(c => now >= c.CutoffAt && now <= c.ReturnUntil
             && permits.Any(p => p.SessionSn == c.SessionSn && p.Confirmed && p.Eligible)).ToArray();
         if (returns.Length > 1) return new(false, "CLASS_ATTENDANCE_AMBIGUOUS");
@@ -38,13 +47,6 @@ public static class ClassAdmissionPolicy
 
         var current = courses.SingleOrDefault(c => now >= c.StartAt && now <= c.CutoffAt && now < c.EndAt);
         if (current is not null) return new(true, "CLASS_ENTRY_ALLOWED", current, ClassAdmissionKind.RegularEntry);
-        for (var i = 0; i + 1 < courses.Length; i++)
-        {
-            var previous = courses[i];
-            var next = courses[i + 1];
-            if (now >= previous.EndAt && now <= previous.ReturnUntil && now < next.StartAt)
-                return new(true, "CLASS_PREENTRY_ALLOWED", next, ClassAdmissionKind.PreEntry);
-        }
         return new(false, "CLASS_WINDOW_CLOSED");
     }
 }

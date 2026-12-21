@@ -72,9 +72,9 @@ namespace gym_system.Application.ScheduleSessionsUseCase.Command.GetOrEnsureSche
             {
                 var previous = ordered[index - 1];
                 var current = ordered[index];
-                if (current.StartAt < previous.EndAt.AddMinutes(10))
+                if (current.StartAt < previous.EndAt.AddMinutes(gym_system.Domain.Entities.ScheduleRules.ScheduleRule.ChangeoverMinutes))
                     throw new InvalidOperationException(
-                        $"啟用中的課表模板在 {current.Date:yyyy-MM-dd} 有重疊或未保留十分鐘間隔，無法生成實際場次。");
+                        $"啟用中的課表模板在 {current.Date:yyyy-MM-dd} 有重疊或未保留{gym_system.Domain.Entities.ScheduleRules.ScheduleRule.ChangeoverMinutes} 分鐘間隔，無法生成實際場次。");
             }
         }
 

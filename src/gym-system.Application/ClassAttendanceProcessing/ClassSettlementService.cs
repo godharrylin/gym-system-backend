@@ -10,12 +10,17 @@ public sealed class ClassSettlementService(IClassAttendanceRepository attendance
     ITicketPassRepository passes, IClock clock)
 {
     public async Task<AttendanceConfirmationResult> SettleAsync(CourseSessionWindow course,
-        ClassWorkItem item, CancellationToken ct, string source = "Auto_Settlement", string operatorId = "SYSTEM")
+        ClassWorkItem item, CancellationToken ct, string source = "Auto_Settlement", string operatorId = "SYSTEM",
+        bool verifyOnly = false, ClassWorkJob? job = null)
     {
         if (source is not ("Auto_Settlement" or "Manual") || string.IsNullOrWhiteSpace(operatorId) || operatorId.Length > 50)
             throw new ArgumentException("Invalid settlement source/operator.");
         var now = clock.Now();
-        if (now <= course.ReturnUntil) throw new InvalidOperationException("B cannot settle the inclusive return window.");
+        // Only the matching, locked B schedule can authorize settlement during the return window.
+        if (job is null ? now <= course.ReturnUntil :
+            job.JobSn != item.JobSn || job.SessionSn != course.SessionSn || job.StartAt != course.StartAt
+            || job.EndAt != course.EndAt || !job.SettlementDue(now))
+            throw new InvalidOperationException("Settlement is not due for this session and item.");
         await passes.LockOwnerAsync(item.UserId, ct);
         var rows = await attendance.GetAttendancesAsync(item.UserId, DateOnly.FromDateTime(course.StartAt), ct);
         var row = rows.SingleOrDefault(x => x.SessionSn == course.SessionSn);
@@ -36,7 +41,7 @@ public sealed class ClassSettlementService(IClassAttendanceRepository attendance
                 ? new("Skipped", null, "NO_CONFIRMED_ATTENDANCE", "原截止未出席，不扣堂。")
                 : new("NeedsReview", null, "CONFIRMED_ATTENDANCE_MISSING", "已完成出席工作但找不到出席資料。");
 
-        // Owner and attendance locks precede usage inspection. No SQL uniqueness rule is assumed.
+        // Validate the entire history even when the initial debit is unique.
         var usage = await settlement.GetUsageAsync(row.AttendanceSn, ct);
         var holds = await reservations.GetByAttendanceAsync(row.AttendanceSn, ct);
         if (item.AttendanceSn is int expected && expected != row.AttendanceSn)
@@ -66,15 +71,16 @@ public sealed class ClassSettlementService(IClassAttendanceRepository attendance
         var hold = live[0];
         if (usage.Count != 0)
         {
-            var u = usage.Count == 1 ? usage[0] : null;
-            if (u is not null && u.Action == "Consume" && u.Source is "Manual" or "Auto_Settlement"
-                && u.PassId == ticket.PassId && u.AttendanceSn == row.AttendanceSn && u.Credits == 1
-                && u.Before > 0 && u.After == u.Before - 1 && u.RecordedAt is not null
-                && u.BusinessAt == course.EndAt && u.ReversedUsageSn is null
-                && hold.State == CreditReservationState.Consumed && hold.UsageSn == u.UsageSn)
-                return new("Completed", row.AttendanceSn, "SETTLEMENT_ALREADY_CONSUMED", "既有正式核銷與占用一致，不重複扣堂。");
+            if (hold.State == CreditReservationState.Consumed && hold.UsageSn == usage[0].UsageSn
+                && ValidHistory(usage, ticket.PassId, row.AttendanceSn, course.EndAt))
+                return new("Completed", row.AttendanceSn, usage[^1].Action == "Reverse"
+                    ? "SETTLEMENT_ALREADY_REVERSED" : usage.Count == 1
+                    ? "SETTLEMENT_ALREADY_CONSUMED" : "SETTLEMENT_ALREADY_REINSTATED",
+                    "沿用既有核銷或沖銷結果，不重複扣堂。");
             return await Review(row, "SETTLEMENT_USAGE_CONFLICT", "既有核銷、沖銷或占用關聯不一致，不重扣。", now, ct);
         }
+        if (verifyOnly)
+            return new("NeedsReview", row.AttendanceSn, "SETTLEMENT_USAGE_MISSING", "找不到既有核銷，停止重扣。");
         if (hold.State != CreditReservationState.Fixed || !ticket.UsableAt(course.CutoffAt)
             || (await reservations.GetByPassAsync(ticket.PassSn, ct)).Where(x => x.HoldsCredit)
                 .Sum(x => (long)x.ReservedCredits) > ticket.CreditsRemaining)
@@ -83,6 +89,33 @@ public sealed class ClassSettlementService(IClassAttendanceRepository attendance
         var usageSn = await settlement.DebitAsync(ticket, row.AttendanceSn, course.EndAt, now, source, operatorId, ct);
         await reservations.UpdateAsync(hold, hold.Consume(now, usageSn), ct);
         return new("Completed", row.AttendanceSn, "CLASS_SETTLED", "本堂扣除一堂並完成核銷，不啟用後續票券。");
+    }
+
+    private static bool ValidHistory(IReadOnlyList<ClassTicketUsage> rows, string passId, int attendanceSn, DateTime end)
+    {
+        ClassTicketUsage? previous = null;
+        foreach (var row in rows)
+        {
+            // Other classes may change this pass between corrections. Validate each snapshot independently.
+            if (row.AttendanceSn != attendanceSn || row.PassId != passId || row.RecordedAt is null
+                || row.UsageSn <= (previous?.UsageSn ?? 0) || row.Before is not >= 0 || row.After is not >= 0
+                || row.After != (long)row.Before.Value - row.Credits) return false;
+            if (previous is null)
+            {
+                if (row.BusinessAt != end || row.Source is not ("Manual" or "Auto_Settlement")) return false;
+            }
+            else if (row.Source != "Manual" || row.BusinessAt is null) return false;
+
+            if (previous?.Action == "Consume")
+            {
+                if (row.Action != "Reverse" || row.Credits != -1 || row.ReversedUsageSn != previous.UsageSn
+                    || row.ReinstatesReverseSn != null) return false;
+            }
+            else if (row.Action != "Consume" || row.Credits != 1 || row.ReversedUsageSn != null
+                || row.ReinstatesReverseSn != previous?.UsageSn) return false;
+            previous = row;
+        }
+        return previous != null;
     }
 
     private async Task<AttendanceConfirmationResult> Review(StudentClassAttendance? row,

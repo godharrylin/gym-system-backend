@@ -17,13 +17,13 @@ internal sealed class SqlClassProcessingRepository(ISqlSession sql) : IClassProc
         return new(text, ClassProcessingSqlParameters.Create(args), sql.Transaction, cancellationToken: ct);
     }
     public Task DiscoverJobsAsync(DateOnly startDate, DateTime now, CancellationToken ct)
-        => sql.Connection.ExecuteAsync(Command("""
+        => sql.Connection.ExecuteAsync(Command($"""
             INSERT dbo.class_processing_job (cls_scdle_arnge_sn,phase,processing_state,class_start_at,
                 class_end_at,instructor_id,scheduled_at,created_at,updated_at)
             SELECT c.cls_scdle_arnge_sn,p.phase,'Pending',c.cls_scdle_arnge_st,c.cls_scdle_arnge_et,
                 c.cls_scdle_arnge_instructor_id,
                 CASE p.phase WHEN 'A' THEN DATEADD(MINUTE,10,c.cls_scdle_arnge_st)
-                             ELSE DATEADD(MINUTE,10,c.cls_scdle_arnge_et) END,@now,@now
+                             ELSE {ClassJobScheduleSql.SettlementAt} END,@now,@now
             FROM dbo.cls_scdle_arnge c CROSS JOIN (VALUES ('A'),('B')) p(phase)
             WHERE c.cls_scdle_date>=@start AND c.cls_scdle_date<=@today
                 AND c.cls_scdle_status IN ('Open','Ongoing','Finished')
@@ -31,9 +31,21 @@ internal sealed class SqlClassProcessingRepository(ISqlSession sql) : IClassProc
                                 WHERE j.cls_scdle_arnge_sn=c.cls_scdle_arnge_sn AND j.phase=p.phase);
             """, new { start = startDate.ToDateTime(TimeOnly.MinValue), today = now.Date, now }, ct));
 
+    public Task<bool> IsImmediateSettlementStartedAsync(int sessionSn, CancellationToken ct)
+        => sql.Connection.ExecuteScalarAsync<bool>(Command("""
+            SELECT CAST(CASE WHEN EXISTS (
+                SELECT 1 FROM dbo.class_processing_job j
+                WHERE j.cls_scdle_arnge_sn=@sessionSn AND j.phase='B'
+                  AND j.scheduled_at=j.class_end_at
+                  AND (j.first_started_at IS NOT NULL OR j.processing_attempts>0
+                       OR EXISTS (SELECT 1 FROM dbo.class_processing_item i WHERE i.job_sn=j.job_sn
+                                  AND (i.processing_state<>'Pending' OR i.first_started_at IS NOT NULL)))
+            ) THEN 1 ELSE 0 END AS bit);
+            """, new { sessionSn }, ct));
+
     public async Task<IReadOnlyList<long>> GetDueJobsAsync(DateTime now, CancellationToken ct)
-        => (await sql.Connection.QueryAsync<long>(Command("""
-            SELECT job_sn FROM dbo.class_processing_job WHERE phase IN ('A','B') AND scheduled_at<@now
+        => (await sql.Connection.QueryAsync<long>(Command($"""
+            SELECT job_sn FROM dbo.class_processing_job WHERE phase IN ('A','B') AND {ClassJobScheduleSql.Due}
                 AND ((processing_state IN ('Pending','Waiting','Failed') AND (next_attempt_at IS NULL OR next_attempt_at<=@now))
                     OR (processing_state='Running' AND lease_expires_at<=@now))
             ORDER BY scheduled_at,job_sn;
@@ -41,11 +53,11 @@ internal sealed class SqlClassProcessingRepository(ISqlSession sql) : IClassProc
 
     public async Task<ClassWorkJob?> TryLeaseAsync(long jobSn, Guid token, string owner, DateTime now, CancellationToken ct)
     {
-        var count = await sql.Connection.ExecuteAsync(Command("""
+        var count = await sql.Connection.ExecuteAsync(Command($"""
             UPDATE dbo.class_processing_job SET processing_state='Running',lease_owner=@owner,lease_token=@token,
                 lease_expires_at=DATEADD(MINUTE,2,@now),processing_attempts=processing_attempts+1,
                 first_started_at=COALESCE(first_started_at,@now),last_started_at=@now,updated_at=@now,next_attempt_at=NULL
-            WHERE job_sn=@jobSn AND phase IN ('A','B') AND scheduled_at<@now
+            WHERE job_sn=@jobSn AND phase IN ('A','B') AND {ClassJobScheduleSql.Due}
                 AND ((processing_state IN ('Pending','Waiting','Failed') AND (next_attempt_at IS NULL OR next_attempt_at<=@now))
                      OR (processing_state='Running' AND lease_expires_at<=@now));
             """, new { jobSn, token, owner, now }, ct));
@@ -95,7 +107,7 @@ internal sealed class SqlClassProcessingRepository(ISqlSession sql) : IClassProc
 
     public async Task<bool> DeferTransientJobAsync(long jobSn, DateTime now, CancellationToken ct)
     {
-        var count = await sql.Connection.ExecuteAsync(Command("""
+        var count = await sql.Connection.ExecuteAsync(Command($"""
             UPDATE dbo.class_processing_job
             SET processing_state='Failed', lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL,
                 completed_at=NULL, processing_attempts=processing_attempts+1,
@@ -103,7 +115,7 @@ internal sealed class SqlClassProcessingRepository(ISqlSession sql) : IClassProc
                 next_attempt_at=DATEADD(SECOND,60,@now), updated_at=@now,
                 last_error_code='CLASS_JOB_TRANSIENT_FAILURE',
                 last_error_message=N'工作初始化遇到暫時性資料庫錯誤；已延後重試，請查系統日誌。'
-            WHERE job_sn=@jobSn AND scheduled_at<@now
+            WHERE job_sn=@jobSn AND {ClassJobScheduleSql.Due}
               AND ((processing_state IN ('Pending','Waiting','Failed')
                     AND (next_attempt_at IS NULL OR next_attempt_at<=@now))
                    OR (processing_state='Running' AND lease_expires_at<=@now));
@@ -124,6 +136,24 @@ internal sealed class SqlClassProcessingRepository(ISqlSession sql) : IClassProc
                 processing_attempts AS Attempts
             FROM dbo.class_processing_item WITH (UPDLOCK,HOLDLOCK) WHERE job_sn=@jobSn ORDER BY user_id,item_sn;
             """, new { jobSn }, ct))).AsList();
+    }
+
+    public async Task<(ClassWorkJob Job, ClassWorkItem Item)?> LockSettlementAsync(long itemSn, string userId, CancellationToken ct)
+    {
+        var jobSn = await sql.Connection.QuerySingleOrDefaultAsync<long?>(Command(
+            "SELECT job_sn FROM dbo.class_processing_item WHERE item_sn=@itemSn AND user_id=@userId;",
+            new { itemSn, userId }, ct));
+        if (jobSn is null) return null;
+        var job = await ReadJobAsync(jobSn.Value, ct);
+        if (job.Phase != "B") return null;
+        var item = await sql.Connection.QuerySingleOrDefaultAsync<ClassWorkItem>(Command("""
+            SELECT item_sn AS ItemSn,job_sn AS JobSn,user_id AS UserId,attendance_sn AS AttendanceSn,
+                processing_state AS State,processing_attempts AS Attempts
+            FROM dbo.class_processing_item WITH (UPDLOCK,HOLDLOCK)
+            WHERE item_sn=@itemSn AND job_sn=@jobSn AND user_id=@userId;
+            """, new { itemSn, jobSn, userId }, ct));
+        if (item is null || item.UserId != userId) return null;
+        return (job, item);
     }
 
     public async Task<ClassWorkItem?> BeginItemAsync(ClassWorkItem original, DateTime now, CancellationToken ct)

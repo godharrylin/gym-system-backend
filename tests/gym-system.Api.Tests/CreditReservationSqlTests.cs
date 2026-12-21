@@ -300,6 +300,451 @@ public sealed class CreditReservationSqlTests
     }
 
     [SqlServerFact]
+    public async Task OperatorPreviewAndApplyPreserveHistoryAndRejectStaleAndRepeatedDebits()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        using var c = f.Tickets.Open();
+        Assert.Equal(1, await c.ExecuteAsync("""
+            UPDATE dbo.sdt_ticket_pass SET credits_total=2,credits_remaining=2 WHERE pass_sn=@sn AND owner_id=@student
+            """, new {sn=f.Pass.Sn,student=f.Student}));
+        await f.FixAttendance();
+        await f.AdvanceToSettlement(1);
+        await f.RunCoordinator();
+        var original = await c.ExecuteScalarAsync<int>("SELECT usage_sn FROM dbo.sdt_ticket_usage_log WHERE attendance_sn=@att",
+            new {att=f.Contexts[0].Attendance});
+        var path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
+            "../../../../../doc/spec/IO_gyms/06-人工操作與異常處理/sql/03-credit-correction.sql"));
+        var script = await File.ReadAllTextAsync(path);
+        var suffix = Guid.NewGuid().ToString("N")[..12];
+        foreach (var name in new[] { "credit_correction_operation", "gym_credit_correct", "gym_credit_lookup", "gym_credit_operator" })
+            script = script.Replace(name, name + suffix);
+        // Isolate the procedure clock to the same synthetic course day used by the coordinator.
+        var time = f.Now.ToString("yyyy-MM-ddTHH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture);
+        script = script.Replace("SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE 'Taipei Standard Time'", $"'{time}'");
+        foreach (var check in new[] { "replay", "stale", "occupied" })
+        {
+            using var tx = c.BeginTransaction();
+            foreach (var batch in System.Text.RegularExpressions.Regex.Split(script, @"(?im)^GO\s*$"))
+                if (!string.IsNullOrWhiteSpace(batch)) await c.ExecuteAsync(batch, transaction: tx);
+            Task<dynamic> Call(string mode, Guid operation, int? target=null, string? action=null) =>
+                c.QuerySingleAsync("dbo.gym_credit_correct" + suffix, new {mode,operation,target,action,reason="fixture correction"},
+                    tx, commandType:System.Data.CommandType.StoredProcedure);
+            var id = Guid.NewGuid();
+            var other = Guid.NewGuid();
+            var preview = await Call("Preview", id, original, "Reverse");
+            Assert.Equal(1,(int)preview.expected_before);
+            Assert.Equal(2,(int)preview.expected_after);
+            await Call("Preview", other, original, "Reverse");
+            var reversed = await Call("Apply", id);
+            Assert.Equal((int)reversed.result_sn,(int)(await Call("Result",id)).result_sn);
+            Assert.Equal((int)reversed.result_sn,(int)(await Call("Apply",id)).result_sn);
+            if (check == "stale")
+            {
+                var ex = await Assert.ThrowsAsync<SqlException>(async () => { await Call("Apply",other); });
+                Assert.Equal(51011,ex.Number);
+                continue; // SQL rolled back the entire fixture transaction.
+            }
+            var restore = Guid.NewGuid();
+            await Call("Preview",restore,(int)reversed.result_sn,"Consume");
+            if (check == "occupied")
+            {
+                await c.ExecuteAsync("UPDATE dbo.sdt_ticket_pass SET credits_remaining=1 WHERE pass_sn=@sn",
+                    new {sn=f.Pass.Sn},tx);
+                var ex = await Assert.ThrowsAsync<SqlException>(async () => { await Call("Apply",restore); });
+                Assert.Equal(51013,ex.Number);
+                continue;
+            }
+            var restored = await Call("Apply",restore);
+            Assert.Equal((int)restored.result_sn,(int)(await Call("Apply",restore)).result_sn);
+            Assert.Equal(1,await c.ExecuteScalarAsync<int>("SELECT credits_remaining FROM dbo.sdt_ticket_pass WHERE pass_sn=@sn",new {sn=f.Pass.Sn},tx));
+            Assert.Equal(1,await c.ExecuteScalarAsync<int>("SELECT sdt_cur_ticket_remain_count FROM dbo.sdt_profile WHERE usr_id=@student",new {student=f.Student},tx));
+            Assert.Equal(3,await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM dbo.sdt_ticket_usage_log WHERE attendance_sn=@att",new {att=f.Contexts[0].Attendance},tx));
+            tx.Rollback();
+        }
+        Assert.Equal(1,await f.UsageCount());
+    }
+
+    [SqlServerFact]
+    public async Task CorrectedUsageIsNeverAutomaticallyDebitedAgain()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        await f.FixAttendance();
+        await f.AdvanceToSettlement(1);
+        Assert.Equal(1, await f.RunCoordinator());
+        using var c = f.Tickets.Open();
+        var attendance = f.Contexts[0].Attendance;
+        foreach (var reverse in new[] { true, false })
+        {
+            await c.ExecuteAsync("""
+                INSERT dbo.sdt_ticket_usage_log (pass_id,usage_dt,usage_type,deducted_credits,
+                    rem_credits_snapshot,operator_id,attendance_sn,usage_action,credits_before_snapshot,
+                    recorded_at,reversed_usage_sn,reinstates_reverse_sn)
+                SELECT TOP (1) pass_id,usage_dt,'Manual',@credits,rem_credits_snapshot-@credits,
+                    'TEST',attendance_sn,@action,rem_credits_snapshot,recorded_at,
+                    CASE WHEN @credits=-1 THEN usage_sn END,CASE WHEN @credits=1 THEN usage_sn END
+                FROM dbo.sdt_ticket_usage_log WHERE attendance_sn=@attendance ORDER BY usage_sn DESC;
+                """, new { attendance, credits = reverse ? -1 : 1, action = reverse ? "Reverse" : "Consume" });
+            var result = await f.Tickets.Transaction(sp => f.SettleIn(sp));
+            Assert.Equal(reverse ? "SETTLEMENT_ALREADY_REVERSED" : "SETTLEMENT_ALREADY_REINSTATED", result.Code);
+        }
+        await c.ExecuteAsync("""
+            UPDATE dbo.sdt_ticket_usage_log SET deducted_credits=1
+            WHERE attendance_sn=@attendance AND usage_action='Reverse';
+            """, new { attendance });
+        Assert.Equal("NeedsReview", (await f.Tickets.Transaction(sp => f.SettleIn(sp))).State);
+        Assert.Equal(3, await f.UsageCount());
+        Assert.Equal(0, (await f.Tickets.Pass(f.Pass.Sn)).Remaining);
+    }
+
+    [SqlServerFact]
+    public async Task RunningPersonalSettlementTimesOutWithoutDispatchAndReleasesDeviceForExit()
+        => await RunWaitingEntry("timeout");
+
+    [SqlServerFact]
+    public async Task WaitingEntryResumesAfterCommitOnlyWithinOriginalCutoff()
+    {
+        await RunWaitingEntry("completed");
+        await RunWaitingEntry("past-cutoff");
+    }
+
+    private async Task RunWaitingEntry(string mode)
+    {
+        await using var f = new Fixture();
+        await using var exiting = new Fixture();
+        await f.InitializeAdmission();
+        if (mode == "timeout")
+        {
+            exiting.Tickets.Clock.Value = f.Now.AddDays(1);
+            await exiting.Initialize();
+        }
+        var end = f.Now.AddMinutes(55);
+        await f.AddContext(end.AddMinutes(5));
+        await f.FixAttendance();
+        await f.AddGateEvent(2, end);
+        f.Tickets.Clock.Value = end.AddMinutes(1);
+        var id = await f.PendingItem(end);
+        var plan = await f.Tickets.AddPlan(type: "M_PASS");
+        await f.Tickets.SeedPass(f.Student, plan, source: f.Pass.Sn, paidAt: end);
+        var lease = Guid.NewGuid();
+        await f.Tickets.Transaction(async sp =>
+        {
+            await sp.GetRequiredService<IClassAttendanceRepository>().LockCalendarAsync(default);
+            var work = sp.GetRequiredService<IClassProcessingRepository>();
+            var target = (await work.LockSettlementAsync(id, f.Student, default))!.Value;
+            Assert.NotNull(await work.TryLeaseAsync(target.Job.JobSn, lease, "TEST", f.Now, default));
+            Assert.NotNull(await work.BeginItemAsync(target.Item, f.Now, default));
+            return true;
+        });
+        var command = new ManualCommand(() => TurnstileCommandResult.Accepted(false));
+        var gate = new DeviceTestCommandGate();
+        var request = Guid.NewGuid();
+        var entry = f.ExecuteManualGate(command, GateDirection.Entry, request, gate);
+        using var c = f.Tickets.Open();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM dbo.device_record WHERE request_id=@request", new { request }) == 0)
+            await Task.Delay(10, deadline.Token);
+        while (!gate.TryEnter()) await Task.Delay(10, deadline.Token);
+        try { Assert.False(entry.IsCompleted); } finally { gate.Exit(); }
+        if (mode == "timeout")
+        {
+            exiting.Tickets.Clock.Value = f.Now;
+            var exitCommand = new ManualCommand(() => TurnstileCommandResult.Accepted(false));
+            var exitRequest = Guid.NewGuid();
+            Assert.True((await exiting.ExecuteManualGate(exitCommand, GateDirection.Exit, exitRequest, gate)).Succeeded);
+            Assert.Equal(1, exitCommand.Calls);
+            Assert.False(entry.IsCompleted);
+            Assert.Equal(1, await c.ExecuteScalarAsync<int>("""
+                SELECT COUNT(*) FROM dbo.device_record
+                WHERE request_id=@exitRequest AND usr_id=@student AND direction=2
+                  AND outcome='Succeeded' AND affects_presence=1
+                """, new { exitRequest, student=exiting.Student }));
+        }
+        if (mode != "timeout")
+        {
+            await f.Tickets.Transaction(async sp =>
+            {
+                var attendance = sp.GetRequiredService<IClassAttendanceRepository>();
+                await attendance.LockCalendarAsync(default);
+                var work = sp.GetRequiredService<IClassProcessingRepository>();
+                var target = (await work.LockSettlementAsync(id, f.Student, default))!.Value;
+                await work.VerifyAndRenewLeaseAsync(target.Job.JobSn, lease, f.Now, default);
+                var course = (await attendance.LockSessionAsync(target.Job.SessionSn, default))!;
+                var result = await sp.GetRequiredService<ClassSettlementService>().SettleAsync(course,
+                    target.Item, default, job: target.Job);
+                await work.CompleteItemAsync(target.Item, result.State, result.AttendanceSn, result.Code,
+                    result.Message, result.BlockedBy, f.Now, default);
+                if (mode == "past-cutoff") f.Tickets.Clock.Value = end.AddMinutes(15).AddMilliseconds(1);
+                return true;
+            });
+        }
+        var response = await entry;
+        if (mode == "timeout") Assert.Equal("PREVIOUS_SETTLEMENT_TIMEOUT", response.Code);
+        Assert.Equal(mode == "completed", response.Succeeded);
+        Assert.True((await f.ExecuteManualGate(command, GateDirection.Entry, request, gate)).Replayed);
+        Assert.Equal(mode == "completed" ? 1 : 0, command.Calls);
+        Assert.Equal(mode == "timeout" ? 0 : 1, await f.UsageCount());
+    }
+
+    [SqlServerFact]
+    public async Task ThreeAdjacentSessionsSettleExactlyOneCreditEachForStudentWhoStays()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        using var c = f.Tickets.Open();
+        Assert.Equal(1, await c.ExecuteAsync("""
+            UPDATE dbo.sdt_ticket_pass SET credits_total=3, credits_remaining=3
+            WHERE pass_sn=@pass AND owner_id=@student;
+            """, new { pass=f.Pass.Sn, student=f.Student }));
+        var end = f.Now.AddMinutes(55);
+        await f.AddContext(end.AddMinutes(5));
+        await f.AddContext(end.AddMinutes(70));
+        await f.FixAttendance();
+        foreach (var minutes in new[] { 0, 16, 65, 81, 141 })
+        {
+            f.Tickets.Clock.Value = end.AddMinutes(minutes);
+            await f.RunCoordinator();
+        }
+        foreach (var context in f.Contexts)
+            Assert.Equal(1, await c.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*) FROM dbo.sdt_ticket_usage_log WHERE attendance_sn=@sn AND usage_action='Consume'",
+                new { sn=context.Attendance }));
+        Assert.Equal(0, (await f.Tickets.Pass(f.Pass.Sn)).Remaining);
+    }
+
+    [SqlServerFact]
+    public async Task AdjacentClassExitBoundaryAndReentrySettleOnlyAttendedClasses()
+    {
+        foreach (var scenario in new[] { "preentry-exit", "return", "stay-exit", "cutoff", "cutoff-plus-ms" })
+        {
+            await using var f = new Fixture();
+            await f.InitializeAdmission();
+            using var c = f.Tickets.Open();
+            Assert.Equal(1, await c.ExecuteAsync("""
+                UPDATE dbo.sdt_ticket_pass SET credits_total=2,credits_remaining=2
+                WHERE pass_sn=@pass AND owner_id=@student;
+                """, new { pass = f.Pass.Sn, student = f.Student }));
+            var end = f.Now.AddMinutes(55);
+            var next = await f.AddContext(end.AddMinutes(5));
+            await f.FixAttendance();
+            var hardware = new ManualCommand(() => TurnstileCommandResult.Accepted(false));
+            async Task Gate(DateTime at, GateDirection direction)
+            {
+                f.Tickets.Clock.Value = at;
+                var result = await f.ExecuteManualGate(hardware, direction);
+                Assert.True(result.Succeeded, scenario + " " + result.Code);
+            }
+            if (scenario != "stay-exit")
+            {
+                await Gate(end.AddMinutes(1), GateDirection.Exit);
+                await Gate(end.AddMinutes(2), GateDirection.Entry);
+            }
+            var exit = scenario switch
+            {
+                "preentry-exit" => end.AddMinutes(4),
+                "return" => end.AddMinutes(7),
+                "stay-exit" => end.AddMinutes(10),
+                "cutoff" => end.AddMinutes(15),
+                _ => end.AddMinutes(15).AddMilliseconds(1)
+            };
+            await Gate(exit, GateDirection.Exit);
+            if (scenario == "return") await Gate(end.AddMinutes(13), GateDirection.Entry);
+            f.Tickets.Clock.Value = end.AddMinutes(15).AddSeconds(1);
+            await f.RunCoordinator();
+            f.Tickets.Clock.Value = end.AddMinutes(75).AddSeconds(1);
+            await f.RunCoordinator();
+            var expected = scenario is "return" or "cutoff-plus-ms" ? 1 : 0;
+            Assert.Equal(1, await f.UsageCount());
+            Assert.Equal(expected, await c.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*) FROM dbo.sdt_ticket_usage_log WHERE attendance_sn=@sn AND usage_action='Consume'",
+                new { sn = next.Attendance }));
+            Assert.Equal(1-expected, (await f.Tickets.Pass(f.Pass.Sn)).Remaining);
+        }
+    }
+
+    [SqlServerFact]
+    public async Task SameGateRequestSettlesLastCreditThenAdmitsToAdjacentClassOnce()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        var end = f.Now.AddMinutes(55);
+        var next = await f.AddContext(end.AddMinutes(5));
+        await f.FixAttendance();
+        await f.AddGateEvent(2, end);
+        f.Tickets.Clock.Value = end.AddMinutes(1);
+        var plan = await f.Tickets.AddPlan(type: "M_PASS");
+        var renewed = await f.Tickets.SeedPass(f.Student, plan, source: f.Pass.Sn, paidAt: end);
+        var command = new ManualCommand(() => TurnstileCommandResult.Accepted(false));
+        var request = Guid.NewGuid();
+        var entry = await f.ExecuteManualGate(command, GateDirection.Entry, request);
+        Assert.True(entry.Succeeded, entry.Code);
+        Assert.True((await f.ExecuteManualGate(command, GateDirection.Entry, request)).Replayed);
+        Assert.Equal(1, command.Calls);
+        Assert.Equal(1, await f.UsageCount());
+        Assert.Equal("Active", (await f.Tickets.Pass(renewed.Sn)).Status);
+        f.Tickets.Clock.Value = end.AddMinutes(2);
+        Assert.True((await f.ExecuteManualGate(command, GateDirection.Exit)).Succeeded);
+        var row = await f.Tickets.Transaction(sp => sp.GetRequiredService<IClassAttendanceRepository>()
+            .FindAttendanceAsync(next.Attendance, default));
+        Assert.Equal("Cancelled", row?.Status);
+    }
+
+    [SqlServerFact]
+    public async Task AdjacentEntryOnlyRequestsSettlementWhenLastCreditHasAPaidSuccessor()
+    {
+        foreach (var scenario in new[] { "monthly", "extra", "last" })
+        {
+            await using var f = new Fixture();
+            await f.InitializeAdmission(scenario == "monthly" ? "M_PASS" : "PACK");
+            if (scenario == "extra")
+            {
+                using var c = f.Tickets.Open();
+                Assert.Equal(1, await c.ExecuteAsync("""
+                    UPDATE dbo.sdt_ticket_pass SET credits_remaining=2,credits_total=2
+                    WHERE pass_sn=@pass AND owner_id=@student;
+                    """, new { pass = f.Pass.Sn, student = f.Student }));
+            }
+            var end = f.Now.AddMinutes(55);
+            var next = await f.AddContext(end.AddMinutes(5));
+            await f.FixAttendance();
+            f.Tickets.Clock.Value = end;
+            var id = await f.PendingItem(end);
+            Task<ClassPreparation?> Check() => f.Tickets.Transaction(async sp =>
+            {
+                var repo = sp.GetRequiredService<IClassAttendanceRepository>();
+                await repo.LockCalendarAsync(default);
+                var course = (await repo.LockSessionAsync(next.Session, default))!;
+                await sp.GetRequiredService<ITicketPassRepository>().LockOwnerAsync(f.Student, default);
+                return await sp.GetRequiredService<AdjacentSettlementService>()
+                    .CheckAsync(f.Student, course, id, f.Now, default);
+            });
+            if (scenario != "last")
+            {
+                Assert.Null(await Check());
+                Assert.Equal(0, await f.UsageCount());
+                continue;
+            }
+            Assert.Equal("CLASS_NO_USABLE_TICKET", (await Check())?.Code);
+            var plan = await f.Tickets.AddPlan(type: "M_PASS");
+            var renewed = await f.Tickets.SeedPass(f.Student, plan, source: f.Pass.Sn, paidAt: f.Now);
+            Assert.Equal(id, (await Check())?.SettlementItemSn);
+            Assert.Equal(0, await f.UsageCount());
+            Assert.Equal("CLASS_SETTLED", (await f.SettlePending(id))?.Code);
+            Assert.Equal("UnActive", (await f.Tickets.Pass(renewed.Sn)).Status);
+            await Assert.ThrowsAsync<ForcedRollback>(() => f.Tickets.Transaction<bool>(async sp =>
+            {
+                var active = await sp.GetRequiredService<ICurrentTicketService>()
+                    .ReconcileAsync(f.Student, f.Now, "SYSTEM", default);
+                Assert.Equal(renewed.Id, active?.TicketId);
+                throw new ForcedRollback();
+            }));
+            Assert.Equal("UnActive", (await f.Tickets.Pass(renewed.Sn)).Status);
+            Assert.Null(await f.SettlePending(id));
+            Assert.Equal(1, await f.UsageCount());
+            Assert.Equal("Depleted", (await f.Tickets.Pass(f.Pass.Sn)).Status);
+        }
+    }
+
+    [SqlServerFact]
+    public async Task ActualSessionConflictUsesFiveMinuteGap()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        await f.Tickets.Transaction(async sp =>
+        {
+            var repo = sp.GetRequiredService<IScheduleSessionRepository>();
+            var first = (await repo.GetByIdAsync(f.Contexts[0].Session.ToString(), default))!;
+            foreach (var gap in new[] { 4, 5, 10, 11 })
+            {
+                var start = first.EndAt.AddMinutes(gap);
+                var candidate = gym_system.Domain.Entities.ScheduleSessions.ScheduleSession.Rehydrate(
+                    first.ArrangeSn + 1, "TEST", first.Date, first.ClassId, first.ClassName, first.ClassLabelColor,
+                    first.InstructorId, first.InstructorName, start, start.AddMinutes(55), first.Status,
+                    first.Source, first.RuleSn, first.IsFree);
+                var conflict = await repo.GetOverlappingSchedulesSessionAsync(candidate, default);
+                Assert.Equal(gap < 5, conflict != null);
+            }
+            return true;
+        });
+    }
+
+    [SqlServerFact]
+    public async Task AdjacentSettlementIncludesEndForBothPersonalAndBackgroundWork()
+    {
+        foreach (var gap in new[] { 5, 10, 11 })
+        {
+            await using var f = new Fixture();
+            await f.InitializeAdmission();
+            var end = f.Now.AddMinutes(55);
+            await f.AddContext(end.AddMinutes(gap));
+            await f.FixAttendance();
+            f.Tickets.Clock.Value = end.AddMilliseconds(-1);
+            var id = await f.PendingItem(end);
+            Assert.Null(await f.SettlePending(id));
+            Assert.Equal(0, await f.RunCoordinator());
+            f.Tickets.Clock.Value = end;
+            if (gap == 5)
+                Assert.Equal("CLASS_SETTLED", (await f.SettlePending(id))?.Code);
+            if (gap == 11)
+            {
+                Assert.Null(await f.SettlePending(id));
+                Assert.Equal(0, await f.RunCoordinator());
+                f.Tickets.Clock.Value = end.AddMinutes(10);
+                Assert.Equal(0, await f.RunCoordinator());
+                f.Tickets.Clock.Value = end.AddMinutes(10).AddMilliseconds(1);
+            }
+            Assert.Equal(1, await f.RunCoordinator());
+            Assert.Equal(("Completed", 1), await f.SettlementAttempts());
+            Assert.Equal(1, await f.UsageCount());
+        }
+    }
+
+    [SqlServerFact]
+    public async Task PersonalSettlementHonorsDeadlineAndLeavesClassLeaseForWorker()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        await f.FixAttendance();
+        var end = await f.AdvanceToSettlement();
+        var id = await f.PendingItem(end);
+        Assert.Null(await f.SettlePending(id));
+        await f.AdvanceToSettlement(1);
+        Assert.Equal("CLASS_SETTLED", (await f.SettlePending(id))?.Code);
+        Assert.Null(await f.SettlePending(id));
+        Assert.Equal(1, await f.RunCoordinator());
+        Assert.Equal(("Completed", 1), await f.SettlementAttempts());
+        Assert.Equal(1, await f.UsageCount());
+    }
+
+    [SqlServerFact]
+    public async Task LostCommitResponseRechecksCompletedItemWithoutDebitingAgain()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        await f.FixAttendance();
+        var id = await f.PendingItem(await f.AdvanceToSettlement(1));
+        var result = await f.SettlePending(id, loseResponse: true);
+        Assert.Equal("SETTLEMENT_ALREADY_CONSUMED", result?.Code);
+        Assert.Equal(("Completed", 1), await f.SettlementAttempts());
+        Assert.Equal(1, await f.UsageCount());
+        Assert.Equal(0, (await f.Tickets.Pass(f.Pass.Sn)).Remaining);
+    }
+
+    [SqlServerFact]
+    public async Task WorkerAndPersonalSettlementShareOneDebitAndOneAttempt()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        await f.FixAttendance();
+        var id = await f.PendingItem(await f.AdvanceToSettlement(1));
+        await Task.WhenAll(f.RunCoordinator(), f.SettlePending(id));
+        Assert.Equal(("Completed", 1), await f.SettlementAttempts());
+        Assert.Equal(1, await f.UsageCount());
+        Assert.Equal(0, (await f.Tickets.Pass(f.Pass.Sn)).Remaining);
+    }
+
+    [SqlServerFact]
     public async Task ConcurrentSettlementOfOneAttendanceDebitsOnlyOnce()
     {
         await using var f = new Fixture();
@@ -339,7 +784,7 @@ public sealed class CreditReservationSqlTests
             SELECT usage_sn AS UsageSn,pass_id AS PassId,attendance_sn AS AttendanceSn,usage_action AS Action,
                 usage_type AS Source,deducted_credits AS Credits,credits_before_snapshot AS [Before],
                 rem_credits_snapshot AS [After],usage_dt AS BusinessAt,recorded_at AS RecordedAt,
-                reversed_usage_sn AS ReversedUsageSn
+                reversed_usage_sn AS ReversedUsageSn,reinstates_reverse_sn AS ReinstatesReverseSn
             FROM dbo.sdt_ticket_usage_log WHERE attendance_sn=@attendance;
             """, new { attendance = f.Contexts[0].Attendance });
         Assert.Equal(hold.UsageSn, usage.UsageSn);
@@ -500,6 +945,17 @@ public sealed class CreditReservationSqlTests
         var row = await f.Tickets.Transaction(sp => sp.GetRequiredService<IClassAttendanceRepository>()
             .FindAttendanceAsync(f.Contexts[0].Attendance, default));
         Assert.Equal(next.Id, row!.PassId);
+    }
+
+    private sealed class LostCommitResponse(IUnitOfWork inner) : IUnitOfWork
+    {
+        public Task BeginAsync(CancellationToken ct) => inner.BeginAsync(ct);
+        public Task RollbackAsync(CancellationToken ct) => inner.RollbackAsync(ct);
+        public async Task CommitAsync(CancellationToken ct)
+        {
+            await inner.CommitAsync(ct);
+            throw new TimeoutException("Test-only lost commit response.");
+        }
     }
 
     private sealed class TimeoutPolicy : IClassProcessingErrorPolicy
@@ -991,6 +1447,53 @@ public sealed class CreditReservationSqlTests
     }
 
     [SqlServerFact]
+    public async Task CancellingNextClassAfterSettlementKeepsDeadlineAndClosesMonthlyReturn()
+    {
+        foreach (var personal in new[] { true, false })
+        {
+            await using var f = new Fixture();
+            await f.InitializeAdmission("M_PASS");
+            var end = f.Now.AddMinutes(55);
+            await f.AddContext(end.AddMinutes(10));
+            await f.FixAttendance();
+            f.Tickets.Clock.Value = end;
+            if (personal)
+                Assert.Equal("Completed", (await f.SettlePending(await f.PendingItem(end)))?.State);
+            else
+                Assert.Equal(1, await f.RunCoordinator());
+            await f.ChangeSchedule(end.AddMinutes(10), true, contextIndex: 1);
+            using var c = f.Tickets.Open();
+            Assert.Equal(end, await c.ExecuteScalarAsync<DateTime>("""
+                SELECT scheduled_at FROM dbo.class_processing_job WHERE cls_scdle_arnge_sn=@session AND phase='B';
+                """, new { session = f.Contexts[0].Session }));
+            var result = await f.Tickets.Transaction(sp => sp.GetRequiredService<IClassAdmissionService>()
+                .PrepareEntryAsync(Guid.NewGuid(), f.Student, default));
+            Assert.Equal("CLASS_RETURN_CLOSED", result.Code);
+            Assert.Equal(("Completed", 1), await f.SettlementAttempts());
+        }
+    }
+
+    [SqlServerFact]
+    public async Task MovingAndCancellingNextSessionRecalculatesUnstartedPreviousSettlement()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        var end = f.Now.AddMinutes(55);
+        await f.AddContext(end.AddMinutes(15));
+        await f.FixAttendance();
+        using var c = f.Tickets.Open();
+        Task<DateTime> Deadline() => c.ExecuteScalarAsync<DateTime>("""
+            SELECT scheduled_at FROM dbo.class_processing_job
+            WHERE cls_scdle_arnge_sn=@session AND phase='B';
+            """, new { session = f.Contexts[0].Session });
+        Assert.Equal(end.AddMinutes(10), await Deadline());
+        await f.ChangeSchedule(end.AddMinutes(10), false, contextIndex: 1);
+        Assert.Equal(end, await Deadline());
+        await f.ChangeSchedule(end.AddMinutes(10), true, contextIndex: 1);
+        Assert.Equal(end.AddMinutes(10), await Deadline());
+    }
+
+    [SqlServerFact]
     public async Task ScheduleTimeChangeKeepsPendingAndHoldAndMovesBothJobDeadlines()
     {
         await using var f = new Fixture();
@@ -1131,7 +1634,8 @@ public sealed class CreditReservationSqlTests
         private readonly HashSet<Guid> manualRequests = [];
         public string? ManualOperator { get; private set; }
 
-        public async Task<GatePassageResult> ExecuteManualGate(ITurnstileCommandClient commands, GateDirection direction, Guid? requestId = null)
+        public async Task<GatePassageResult> ExecuteManualGate(ITurnstileCommandClient commands, GateDirection direction, Guid? requestId = null,
+            DeviceTestCommandGate? sharedGate = null)
         {
             if (ManualOperator is null)
             {
@@ -1154,7 +1658,8 @@ public sealed class CreditReservationSqlTests
             var service = new GatePassageService(identity, sp.GetRequiredService<IGateDeviceRepository>(),
                 sp.GetRequiredService<IGatePassageRepository>(), sp.GetRequiredService<IStudentProfileRepository>(),
                 sp.GetRequiredService<IUnitOfWork>(), Tickets.Clock, commands, new TurnstileSettings(),
-                new DeviceTestCommandGate(), NullLogger<GatePassageService>.Instance, sp.GetRequiredService<IClassAdmissionService>());
+                sharedGate ?? new DeviceTestCommandGate(), NullLogger<GatePassageService>.Instance, sp.GetRequiredService<IClassAdmissionService>(),
+                Coordinator(sp, false));
             return await service.ExecuteManualAsync(Student, direction, ManualOperator, id, default);
         }
 
@@ -1289,19 +1794,31 @@ public sealed class CreditReservationSqlTests
                 new(0, 0, Student, Contexts[0].Attendance, "Running", 1), default, source);
         }
 
+        public async Task<long> PendingItem(DateTime end)
+            => await Tickets.Transaction(sp => sp.GetRequiredService<IClassAttendanceRepository>()
+                .GetPriorUnsettledAsync(Student, end.AddMinutes(5), default)) ?? throw new InvalidOperationException();
+
+        public async Task<AttendanceConfirmationResult?> SettlePending(long id, bool loseResponse = false)
+        {
+            using var scope = Tickets.Provider.CreateScope();
+            return await Coordinator(scope.ServiceProvider, false, loseResponse).TrySettlePendingAsync(id, Student, default);
+        }
+
         public async Task<int> RunCoordinator(bool failAfterDebit = false)
         {
             using var scope = Tickets.Provider.CreateScope();
-            var sp = scope.ServiceProvider;
-            var coordinator = new ClassProcessingCoordinator(sp.GetRequiredService<IClassAttendanceRepository>(),
+            return await Coordinator(scope.ServiceProvider, failAfterDebit).RunOnceAsync(default);
+        }
+
+        private ClassProcessingCoordinator Coordinator(IServiceProvider sp, bool failAfterDebit, bool loseResponse = false)
+            => new ClassProcessingCoordinator(sp.GetRequiredService<IClassAttendanceRepository>(),
                 sp.GetRequiredService<IClassProcessingRepository>(), sp.GetRequiredService<AttendanceConfirmationService>(),
                 failAfterDebit ? new ClassSettlementService(sp.GetRequiredService<IClassAttendanceRepository>(),
                     sp.GetRequiredService<ICreditReservationRepository>(), new FailAfterDebit(sp.GetRequiredService<IClassSettlementRepository>()),
                     sp.GetRequiredService<ITicketPassRepository>(), Tickets.Clock) : sp.GetRequiredService<ClassSettlementService>(),
-                sp.GetRequiredService<IUnitOfWork>(), Tickets.Clock, sp.GetRequiredService<ClassProcessingSettings>(),
+                loseResponse ? new LostCommitResponse(sp.GetRequiredService<IUnitOfWork>()) : sp.GetRequiredService<IUnitOfWork>(),
+                Tickets.Clock, sp.GetRequiredService<ClassProcessingSettings>(),
                 failAfterDebit ? new TimeoutPolicy() : sp.GetRequiredService<IClassProcessingErrorPolicy>(), NullLogger<ClassProcessingCoordinator>.Instance);
-            return await coordinator.RunOnceAsync(default);
-        }
 
         public Task<IReadOnlyList<CreditReservation>> Holds()
             => Tickets.Transaction(sp => sp.GetRequiredService<ICreditReservationRepository>()
@@ -1328,11 +1845,11 @@ public sealed class CreditReservationSqlTests
                 return completion;
             });
 
-        public Task<bool> ChangeSchedule(DateTime newStart, bool cancelled, bool failAfterSync = false)
+        public Task<bool> ChangeSchedule(DateTime newStart, bool cancelled, bool failAfterSync = false, int contextIndex = 0)
             => Tickets.Transaction(async sp =>
             {
                 var repository = sp.GetRequiredService<IScheduleSessionRepository>();
-                var id = Contexts[0].Session.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var id = Contexts[contextIndex].Session.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 await repository.AcquireSessionMutationLockAsync(id, default);
                 var old = (await repository.GetByIdAsync(id, default))!;
                 old.EnsureEditable(Now.AddMinutes(2));

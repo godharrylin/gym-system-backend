@@ -62,8 +62,12 @@ public sealed class ScheduleSessionStageThreeTests
         Assert.Equal("RULE001", result.Sessions[0].RuleSn);
     }
 
-    [Fact]
-    public async Task EmptyWeek_WithConflictingTemplates_FailsWithoutSavingSessions()
+    [Theory]
+    [InlineData(4, false)]
+    [InlineData(5, true)]
+    [InlineData(10, true)]
+    [InlineData(11, true)]
+    public async Task EmptyWeekEnforcesMinimumGap(int gap, bool allowed)
     {
         var repository = new FakeRepository
         {
@@ -75,17 +79,23 @@ public sealed class ScheduleSessionStageThreeTests
                     "U001", "Coach"),
                 ScheduleSessionTemplate.Rehydrate(
                     "RULE002", "CLS000002", "Pilates", "green", false,
-                    DayOfWeek.Tuesday, TimeSpan.FromHours(20).Add(TimeSpan.FromMinutes(5)),
-                    TimeSpan.FromHours(21).Add(TimeSpan.FromMinutes(5)), "U002", "Coach 2")
+                    DayOfWeek.Tuesday, TimeSpan.FromHours(20).Add(TimeSpan.FromMinutes(gap)),
+                    TimeSpan.FromHours(21).Add(TimeSpan.FromMinutes(gap)), "U002", "Coach 2")
             ]
         };
         var handler = new GetOrEnsureScheduleWeekHandler(repository, new FakeWork());
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => handler.Handle(
-            new GetOrEnsureScheduleWeekCommand { WeekStart = new DateOnly(2026, 10, 19) },
-            CancellationToken.None));
-
-        Assert.Empty(repository.Sessions);
+        var command = new GetOrEnsureScheduleWeekCommand { WeekStart = new DateOnly(2026, 10, 19) };
+        if (allowed)
+        {
+            await handler.Handle(command, CancellationToken.None);
+            Assert.Equal(2, repository.Sessions.Count);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => handler.Handle(command, CancellationToken.None));
+            Assert.Empty(repository.Sessions);
+        }
         Assert.True(repository.LockAcquiredBeforeRead);
     }
 

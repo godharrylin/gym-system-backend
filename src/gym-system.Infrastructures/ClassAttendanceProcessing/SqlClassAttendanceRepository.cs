@@ -238,16 +238,31 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
         bool? CreatedPending, bool? CreatedReservation);
 
     public Task EnsureJobsAsync(CourseSessionWindow course, DateTime now, CancellationToken ct)
-        => sql.Connection.ExecuteAsync(Command("""
+        => sql.Connection.ExecuteAsync(Command($"""
             INSERT dbo.class_processing_job
                 (cls_scdle_arnge_sn,phase,processing_state,class_start_at,class_end_at,
                  instructor_id,scheduled_at,created_at,updated_at)
             SELECT @SessionSn,p.phase,'Pending',@StartAt,@EndAt,@InstructorId,
-                CASE p.phase WHEN 'A' THEN DATEADD(MINUTE,10,@StartAt) ELSE DATEADD(MINUTE,10,@EndAt) END,@now,@now
-            FROM (VALUES ('A'),('B')) p(phase)
-            WHERE NOT EXISTS (SELECT 1 FROM dbo.class_processing_job WITH (UPDLOCK,HOLDLOCK)
+                CASE p.phase WHEN 'A' THEN DATEADD(MINUTE,10,@StartAt) ELSE {ClassJobScheduleSql.SettlementAt} END,@now,@now
+            FROM dbo.cls_scdle_arnge c CROSS JOIN (VALUES ('A'),('B')) p(phase)
+            WHERE c.cls_scdle_arnge_sn=@SessionSn
+              AND NOT EXISTS (SELECT 1 FROM dbo.class_processing_job WITH (UPDLOCK,HOLDLOCK)
                               WHERE cls_scdle_arnge_sn=@SessionSn AND phase=p.phase);
             """, new { course.SessionSn, course.StartAt, course.EndAt, course.InstructorId, now }, ct));
+
+    public Task<bool> HasPaidSuccessorAsync(string userId, int sourcePassSn, DateTime now, CancellationToken ct)
+        => sql.Connection.ExecuteScalarAsync<bool>(Command("""
+            SELECT CAST(CASE WHEN EXISTS (
+                SELECT 1 FROM dbo.sdt_ticket_pass p WITH (UPDLOCK,HOLDLOCK)
+                JOIN dbo.order_items i ON i.order_items_sn=p.order_items_sn
+                LEFT JOIN dbo.sdt_ticket_pass source ON source.pass_sn=p.renewed_from_pass_sn
+                WHERE p.owner_id=@userId AND p.valid_status='UnActive'
+                  AND i.order_items_payment_state='Paid' AND i.order_items_paid_at<=@now
+                  AND (p.renewed_from_pass_sn IS NULL OR p.renewed_from_pass_sn=@sourcePassSn
+                       OR (source.owner_id=@userId AND source.valid_status IN ('Expire','Depleted')))
+                  AND (p.ticket_plan_kind_type='M_PASS' OR (p.ticket_plan_kind_type='PACK' AND p.credits_remaining>0))
+            ) THEN 1 ELSE 0 END AS bit);
+            """, new { userId, sourcePassSn, now }, ct));
 
     public async Task<long?> GetPriorUnsettledAsync(string userId, DateTime classStart, CancellationToken ct)
     {

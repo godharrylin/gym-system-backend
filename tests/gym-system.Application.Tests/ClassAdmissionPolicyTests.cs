@@ -59,8 +59,12 @@ public sealed class ClassAdmissionPolicyTests
         Assert.Equal(previous, returning.Session);
         Assert.Equal(ClassAdmissionKind.Return, returning.Kind);
         var newStudent = ClassAdmissionPolicy.Select(now, [previous, next], []);
-        Assert.Equal(next, newStudent.Session);
-        Assert.Equal(ClassAdmissionKind.PreEntry, newStudent.Kind);
+        Assert.False(newStudent.Allowed);
+        var adjacent = Course(2, 19, 5);
+        Assert.Equal(ClassAdmissionKind.PreEntry, ClassAdmissionPolicy.Select(previous.EndAt,
+            [previous, adjacent], [new(1, true, true)]).Kind);
+        Assert.Equal(ClassAdmissionKind.RegularEntry, ClassAdmissionPolicy.Select(adjacent.StartAt,
+            [previous, adjacent], [new(1, true, true)]).Kind);
         Assert.False(ClassAdmissionPolicy.Select(Day.AddHours(19).AddMinutes(11), [previous, next], []).Allowed);
         Assert.Equal(ClassAdmissionKind.RegularEntry,
             ClassAdmissionPolicy.Select(next.StartAt, [previous, next], []).Kind);

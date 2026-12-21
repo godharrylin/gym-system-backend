@@ -26,8 +26,13 @@ internal sealed class SqlClassSettlementRepository(ISqlSession sql) : IClassSett
             SELECT usage_sn AS UsageSn,pass_id AS PassId,attendance_sn AS AttendanceSn,usage_action AS Action,
                 usage_type AS Source,deducted_credits AS Credits,credits_before_snapshot AS [Before],
                 rem_credits_snapshot AS [After],usage_dt AS BusinessAt,recorded_at AS RecordedAt,
-                reversed_usage_sn AS ReversedUsageSn
-            FROM dbo.sdt_ticket_usage_log WITH (UPDLOCK,HOLDLOCK) WHERE attendance_sn=@attendanceSn ORDER BY usage_sn;
+                reversed_usage_sn AS ReversedUsageSn,reinstates_reverse_sn AS ReinstatesReverseSn
+            FROM dbo.sdt_ticket_usage_log u WITH (UPDLOCK,HOLDLOCK)
+            WHERE attendance_sn=@attendanceSn OR EXISTS (
+                SELECT 1 FROM dbo.sdt_ticket_usage_log parent WITH (UPDLOCK,HOLDLOCK)
+                WHERE parent.attendance_sn=@attendanceSn
+                  AND parent.usage_sn IN (u.reversed_usage_sn,u.reinstates_reverse_sn))
+            ORDER BY usage_sn;
             """, new { attendanceSn }, ct))).AsList();
 
     public async Task<int> DebitAsync(AdmissionTicket original, int attendanceSn, DateTime businessAt,
@@ -50,13 +55,22 @@ internal sealed class SqlClassSettlementRepository(ISqlSession sql) : IClassSett
             """, new { original.PassSn, original.PassId, original.OwnerId, original.CreditsRemaining,
                 businessAt, recordedAt, operatorId }, ct));
         if (count != 1) throw new InvalidOperationException("Fixed ticket balance/state changed; debit rolled back.");
-        var usage = await sql.Connection.ExecuteScalarAsync<int>(Command("""
+        int usage;
+        try
+        {
+            usage = await sql.Connection.ExecuteScalarAsync<int>(Command("""
             INSERT dbo.sdt_ticket_usage_log (pass_id,usage_dt,usage_type,deducted_credits,
                 rem_credits_snapshot,operator_id,remark,attendance_sn,usage_action,credits_before_snapshot,recorded_at)
             OUTPUT inserted.usage_sn
             VALUES (@PassId,@businessAt,@source,1,@after,@operatorId,N'課程結算',@attendanceSn,'Consume',@CreditsRemaining,@recordedAt);
             """, new { original.PassId, original.CreditsRemaining, after = original.CreditsRemaining - 1,
                 attendanceSn, businessAt, recordedAt, source, operatorId }, ct));
+        }
+        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627
+            && ex.Message.Contains("UX_usage_initial_consume", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new DuplicateClassDebitException(ex);
+        }
         // Update only the same projected ticket. Do not activate or replace it with a queued pass.
         await sql.Connection.ExecuteAsync(Command("""
             UPDATE dbo.sdt_profile SET sdt_cur_ticket_remain_count=@after,

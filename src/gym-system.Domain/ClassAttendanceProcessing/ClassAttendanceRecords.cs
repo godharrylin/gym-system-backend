@@ -55,7 +55,11 @@ public sealed record ClassGateEvent(Guid? RequestId, int Direction, string? Iden
 
 public sealed record ClassWorkItem(long ItemSn, long JobSn, string UserId, int? AttendanceSn, string State, int Attempts);
 public sealed record ClassWorkJob(long JobSn, int SessionSn, string Phase, string State,
-    DateTime StartAt, DateTime EndAt, DateTime ScheduledAt, Guid? LeaseToken, DateTime? LeaseExpiresAt);
+    DateTime StartAt, DateTime EndAt, DateTime ScheduledAt, Guid? LeaseToken, DateTime? LeaseExpiresAt)
+{
+    public bool SettlementDue(DateTime now) => Phase == "B" &&
+        (ScheduledAt == EndAt ? now >= EndAt : ScheduledAt == EndAt.AddMinutes(10) && now > ScheduledAt);
+}
 
 public interface IClassAttendanceRepository
 {
@@ -75,5 +79,6 @@ public interface IClassAttendanceRepository
     Task<ClassGateContext?> GetRequestContextAsync(Guid requestId, string userId, CancellationToken ct);
     Task EnsureJobsAsync(CourseSessionWindow course, DateTime now, CancellationToken ct);
     Task<long?> GetPriorUnsettledAsync(string userId, DateTime classStart, CancellationToken ct);
+    Task<bool> HasPaidSuccessorAsync(string userId, int sourcePassSn, DateTime now, CancellationToken ct);
     Task<IReadOnlyList<string>> GetCandidatesAsync(int sessionSn, DateOnly day, CancellationToken ct, bool includeGateHistory = true);
 }

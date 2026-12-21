@@ -47,9 +47,17 @@ namespace gym_system.Infrastructures
         public Task RollbackAsync(CancellationToken ct)
         {
             if (_session.Transaction is null) return Task.CompletedTask;
-            _session.Transaction.Rollback();
-            _session.Transaction.Dispose();
-            _session.Transaction = null;
+            var transaction = _session.Transaction;
+            try
+            {
+                // A failed commit may already have detached the SQL transaction.
+                if (transaction.Connection != null) transaction.Rollback();
+            }
+            finally
+            {
+                _session.Transaction = null;
+                transaction.Dispose();
+            }
             return Task.CompletedTask;
         }
     }

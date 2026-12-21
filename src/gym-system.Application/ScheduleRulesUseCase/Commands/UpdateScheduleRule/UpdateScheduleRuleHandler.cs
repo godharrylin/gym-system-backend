@@ -68,7 +68,7 @@ namespace gym_system.Application.ScheduleRulesUseCase.Commands.UpdateScheduleRul
                     command.StartTime,
                     duration,
                     command.StartTime + TimeSpan.FromMinutes(duration),
-                    existingRule.BufferTime,
+                    ScheduleRule.ChangeoverMinutes,
                     command.InstructorId,
                     command.IsActive);
 

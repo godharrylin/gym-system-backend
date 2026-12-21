@@ -6,7 +6,7 @@ namespace gym_system.Domain.Entities.ScheduleRules
         /// <summary>
         ///  schedule rule sn
         /// </summary>
-        public const int ChangeoverMinutes = 10;
+        public const int ChangeoverMinutes = 5;
         public string RuleSn { get; set; } = string.Empty;
         public string ClassId { get; private set; } = string.Empty;
         public System.DayOfWeek DayOfWeek { get; private set; }

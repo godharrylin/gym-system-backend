@@ -5,11 +5,14 @@ using gym_system.Domain.Repositories;
 
 namespace gym_system.Application.ClassAttendanceProcessing;
 
-public sealed record ClassPreparation(bool Allowed, string Code, string Message);
+public sealed record ClassPreparation(bool Allowed, string Code, string Message, long? SettlementItemSn = null,
+    int? SessionSn = null, DateTime? CutoffAt = null);
 public sealed record ClassCompletion(string? Code = null, string? Message = null);
 
 public interface IClassAdmissionService
 {
+    Task<ClassPreparation> ResumeEntryAsync(Guid requestId, string studentId, ClassPreparation original, CancellationToken ct)
+        => throw new NotSupportedException();
     Task LockAsync(CancellationToken ct);
     Task<ClassPreparation> PrepareEntryAsync(Guid requestId, string studentId, CancellationToken ct);
     Task<ClassPreparation> PrepareManualEntryAsync(long correctionSn, string studentId, CancellationToken ct);
@@ -22,7 +25,8 @@ public interface IClassAdmissionService
 public sealed class ClassAdmissionService(IClassAttendanceRepository attendance,
     ICreditReservationRepository reservations, CreditReservationService credits,
     ITicketPassRepository passes, ICurrentTicketService currentTickets, IStudentProfileRepository profiles,
-    IClock clock, ClassProcessingSettings settings, IClassProcessingRepository work) : IClassAdmissionService
+    IClock clock, ClassProcessingSettings settings, IClassProcessingRepository work,
+    AdjacentSettlementService adjacent) : IClassAdmissionService
 {
     public Task LockAsync(CancellationToken ct) => attendance.LockCalendarAsync(ct);
 
@@ -32,8 +36,11 @@ public sealed class ClassAdmissionService(IClassAttendanceRepository attendance,
     public Task<ClassPreparation> PrepareManualEntryAsync(long correctionSn, string studentId, CancellationToken ct)
         => PrepareEntryCoreAsync(null, correctionSn, studentId, ct);
 
+    public Task<ClassPreparation> ResumeEntryAsync(Guid requestId, string studentId, ClassPreparation original, CancellationToken ct)
+        => PrepareEntryCoreAsync(requestId, null, studentId, ct, original);
+
     private async Task<ClassPreparation> PrepareEntryCoreAsync(Guid? requestId, long? correctionSn,
-        string studentId, CancellationToken ct)
+        string studentId, CancellationToken ct, ClassPreparation? original = null)
     {
         if ((requestId is null) == (correctionSn is null)) throw new ArgumentException("Exactly one entry source is required.");
         if (!settings.Enabled) return new(false, "CLASS_PROCESSING_NOT_ENABLED", "課程進場處理尚未啟用，請洽工作人員。");
@@ -57,7 +64,13 @@ public sealed class ClassAdmissionService(IClassAttendanceRepository attendance,
             return new(false, decision.Code, "目前不在可進場或回場的課程時段。");
         }
         var course = decision.Session!;
-        if (!ClassPresenceHistory.At(await attendance.GetEventsAsync(studentId, DateOnly.FromDateTime(now), ct), now, requestId).Known)
+        if (original != null && (course.SessionSn != original.SessionSn || course.CutoffAt != original.CutoffAt
+            || now > original.CutoffAt || decision.Kind == ClassAdmissionKind.Return))
+            return new(false, "CLASS_WINDOW_CHANGED", "課程時段已變更，請重新確認。");
+        var presence = ClassPresenceHistory.At(await attendance.GetEventsAsync(studentId, DateOnly.FromDateTime(now), ct), now, requestId);
+        if (original != null && presence.Inside)
+            return new(false, "CLASS_ALREADY_INSIDE", "學生已在館內。");
+        if (!presence.Known)
             return new(false, "CLASS_GATE_RESULT_REVIEW", "先前進出結果尚未確認，請洽工作人員。");
         await attendance.EnsureJobsAsync(course, now, ct);
         var row = existing.SingleOrDefault(x => x.SessionSn == course.SessionSn);
@@ -67,6 +80,8 @@ public sealed class ClassAdmissionService(IClassAttendanceRepository attendance,
 
         if (decision.Kind == ClassAdmissionKind.Return)
         {
+            if (now >= course.EndAt && await work.IsImmediateSettlementStartedAsync(course.SessionSn, ct))
+                return new(false, "CLASS_RETURN_CLOSED", "本堂已開始結算，取物請洽工作人員。");
             if (row?.ConfirmedEligible != true || row.PassId is null)
                 return new(false, "CLASS_RETURN_NOT_ELIGIBLE", "沒有此堂有效回場資格。");
             var source = await attendance.FindTicketAsync(studentId, row.PassId, ct);
@@ -85,12 +100,8 @@ public sealed class ClassAdmissionService(IClassAttendanceRepository attendance,
 
         if (await attendance.GetPriorUnsettledAsync(studentId, course.StartAt, ct) is long priorItem)
         {
-            var progress = await work.GetSettlementProgressAsync(priorItem, studentId, now, ct);
-            if (progress?.Running == true)
-                return new(false, "PREVIOUS_SETTLEMENT_PROCESSING", "上一堂結算處理中，請稍後重新輸入電話並確認進場");
-            if (progress?.State is "Failed" or "NeedsReview")
-                return new(false, "PREVIOUS_SETTLEMENT_REVIEW", "上一堂結算未完成：" + progress.Message + " 請洽工作人員。");
-            return new(false, "PREVIOUS_SETTLEMENT_PENDING", "上一堂尚未完成結算，請洽工作人員；不是票券不足。");
+            var restriction = await adjacent.CheckAsync(studentId, course, priorItem, now, ct);
+            if (restriction != null) return restriction with { SessionSn = course.SessionSn, CutoffAt = course.CutoffAt };
         }
         var current = await currentTickets.ReconcileAsync(studentId, now, "SYSTEM", ct);
         var ticket = current is null ? null : await attendance.FindTicketAsync(studentId, current.TicketId, ct);
@@ -193,6 +204,14 @@ public sealed class ClassAdmissionService(IClassAttendanceRepository attendance,
         if (session.Cancelled)
             return new("CLASS_CANCELLED_DURING_DISPATCH", "設備已開門，但課程已取消；不恢復預參加資格，請洽工作人員。");
         var deadline = context.Kind == "Return" ? session.ReturnUntil : session.CutoffAt;
+        if (context.Kind == "Return" && respondedAt >= session.EndAt && respondedAt <= deadline)
+        {
+            var day = await attendance.GetSessionsAsync(DateOnly.FromDateTime(session.StartAt), ct);
+            var atResponse = ClassAdmissionPolicy.Select(respondedAt, day, [new(session.SessionSn, true, true)]);
+            if (atResponse.Kind != ClassAdmissionKind.Return || atResponse.Session?.SessionSn != session.SessionSn
+                || await work.IsImmediateSettlementStartedAsync(session.SessionSn, ct))
+                return new("CLASS_RETURN_CLOSED", "設備已開門，本堂回場時段已結束，請洽工作人員。");
+        }
         if (context.Kind == "Return" && respondedAt > deadline)
             return new("CLASS_RETURN_LATE", "設備已開門，但已超過原回場期限，請洽工作人員。");
         if (respondedAt > deadline && context.Kind != "Return")
@@ -254,6 +273,7 @@ public sealed class ClassAdmissionService(IClassAttendanceRepository attendance,
                 }
                 continue;
             }
+            if (respondedAt < course.StartAt.AddMinutes(-10)) continue;
             foreach (var hold in await reservations.GetByAttendanceAsync(row.AttendanceSn, ct))
                 if (hold.State == CreditReservationState.Reserved || hold.ReviewFromState == CreditReservationState.Reserved)
                     await reservations.UpdateAsync(hold, hold.Release(clock.Now(), "EXIT_BEFORE_CUTOFF", "截止前成功離場，釋放暫占。"), ct);
@@ -263,7 +283,7 @@ public sealed class ClassAdmissionService(IClassAttendanceRepository attendance,
             await attendance.UpdateAttendanceAsync(row, row with { Status = "Cancelled", Eligibility = null,
                 UpdatedAt = clock.Now(), CheckOutAt = respondedAt }, ct);
         }
-        var linkedExit = confirmedExit ?? pendingExit ?? (correctionSn is not null ? earlyPending : null);
+        var linkedExit = earlyPending ?? pendingExit ?? confirmedExit;
         if (linkedExit is not null)
         {
             if (requestId is Guid gateId)
@@ -271,7 +291,7 @@ public sealed class ClassAdmissionService(IClassAttendanceRepository attendance,
             else
                 await attendance.BindManualCorrectionAsync(correctionSn!.Value, userId, linkedExit.AttendanceSn, ct);
         }
-        if (confirmedExit is not null)
+        if (confirmedExit is not null && linkedExit == confirmedExit && confirmedExit.Status != "CheckOut")
             await attendance.UpdateAttendanceAsync(confirmedExit, confirmedExit with {
                 Status = "CheckOut", CheckOutAt = respondedAt, UpdatedAt = clock.Now() }, ct);
     }

@@ -8,7 +8,7 @@ namespace gym_system.Infrastructures
     internal sealed class SqlScheduleSessionRepository : IScheduleSessionRepository
     {
         private readonly ISqlSession _session;
-        private readonly int BUFFER_TIME = 10;
+        private const int BUFFER_TIME = gym_system.Domain.Entities.ScheduleRules.ScheduleRule.ChangeoverMinutes;
 
         public SqlScheduleSessionRepository(ISqlSession session)
         {
@@ -137,6 +137,12 @@ namespace gym_system.Infrastructures
                 sql, new { Resource = resource }, transaction: _session.Transaction, cancellationToken: ct));
         }
 
+        private Task RefreshPredecessorsAsync(DateTime newStart, DateTime? oldStart, DateTime? changedAt, CancellationToken ct)
+            => _session.Connection.ExecuteAsync(new CommandDefinition(
+                ClassAttendanceProcessing.ClassJobScheduleSql.RefreshPredecessors,
+                new { newStart, oldStart = oldStart ?? newStart, changedAt },
+                transaction: _session.Transaction, cancellationToken: ct));
+
         public async Task<bool> AddAsync(ScheduleSession newSession, CancellationToken ct)
         {
             const string sql = """
@@ -199,7 +205,8 @@ namespace gym_system.Infrastructures
             );
 
             var affectedRows = await _session.Connection.ExecuteAsync(command);
-
+            if (affectedRows == 1)
+                await RefreshPredecessorsAsync(newSession.StartAt, null, newSession.UpdateTime, ct);
             return affectedRows == 1;
         }
 
@@ -263,7 +270,8 @@ namespace gym_system.Infrastructures
                     transaction: _session.Transaction,
                     cancellationToken: ct);
 
-                await _session.Connection.ExecuteAsync(cmd);
+                if (await _session.Connection.ExecuteAsync(cmd) == 1)
+                    await RefreshPredecessorsAsync(session.StartAt, null, session.UpdateTime, ct);
             }
         }
 
@@ -359,6 +367,7 @@ namespace gym_system.Infrastructures
                     cls_scdle_status = @Status,
                     cls_scdle_arnge_is_free = @IsFree,
                     cls_scdle_arnge_up_dt = @UpdateTime
+                OUTPUT deleted.cls_scdle_arnge_st
                 WHERE cls_scdle_arnge_sn = @ArrangeSn;
                 """;
 
@@ -382,7 +391,10 @@ namespace gym_system.Infrastructures
                 transaction: _session.Transaction,
                 cancellationToken: ct);
 
-            return await _session.Connection.ExecuteAsync(cmd) > 0;
+            var oldStart = await _session.Connection.QuerySingleOrDefaultAsync<DateTime?>(cmd);
+            if (oldStart is null) return false;
+            await RefreshPredecessorsAsync(scheduleSession.StartAt, oldStart, scheduleSession.UpdateTime, ct);
+            return true;
         }
 
         private static ScheduleSession ToSession(ScheduleSessionRow row)

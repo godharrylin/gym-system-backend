@@ -90,10 +90,12 @@ internal sealed class SqlScheduleAttendanceSynchronizer(
 
         // Preserve Pending/holds on time or teacher changes. Never change original gate events.
         // An unprocessed cancelled job can be re-opened, but its cancelled attendance is not revived here.
-        await sql.Connection.ExecuteAsync(Command("""
+        await sql.Connection.ExecuteAsync(Command($"""
+            DECLARE @settleAt datetime2(3) = (SELECT {ClassJobScheduleSql.SettlementAt}
+                FROM dbo.cls_scdle_arnge c WHERE c.cls_scdle_arnge_sn=@SessionSn);
             UPDATE dbo.class_processing_job
             SET class_start_at=@StartAt, class_end_at=@EndAt, instructor_id=@InstructorId,
-                scheduled_at=CASE phase WHEN 'A' THEN DATEADD(MINUTE,10,@StartAt) ELSE DATEADD(MINUTE,10,@EndAt) END,
+                scheduled_at=CASE phase WHEN 'A' THEN DATEADD(MINUTE,10,@StartAt) ELSE @settleAt END,
                 processing_state=CASE WHEN @Cancelled=1 THEN 'Cancelled' ELSE 'Pending' END,
                 next_attempt_at=NULL, updated_at=@changedAt,
                 last_error_code=CASE WHEN @Cancelled=1 THEN 'CLASS_CANCELLED' ELSE NULL END,
@@ -105,7 +107,7 @@ internal sealed class SqlScheduleAttendanceSynchronizer(
                  scheduled_at,created_at,updated_at)
             SELECT @SessionSn,p.phase,CASE WHEN @Cancelled=1 THEN 'Cancelled' ELSE 'Pending' END,
                    @StartAt,@EndAt,@InstructorId,
-                   CASE p.phase WHEN 'A' THEN DATEADD(MINUTE,10,@StartAt) ELSE DATEADD(MINUTE,10,@EndAt) END,
+                   CASE p.phase WHEN 'A' THEN DATEADD(MINUTE,10,@StartAt) ELSE @settleAt END,
                    @changedAt,@changedAt
             FROM (VALUES ('A'),('B')) p(phase)
             WHERE NOT EXISTS (SELECT 1 FROM dbo.class_processing_job WITH (UPDLOCK,HOLDLOCK)

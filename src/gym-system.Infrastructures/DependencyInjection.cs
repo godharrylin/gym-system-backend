@@ -51,6 +51,7 @@ namespace gym_system.Infrastructures
             services.AddScoped<gym_system.Domain.ClassAttendanceProcessing.IClassProcessingRepository,
                 ClassAttendanceProcessing.SqlClassProcessingRepository>();
             services.AddScoped<gym_system.Application.ClassAttendanceProcessing.AttendanceConfirmationService>();
+            services.AddScoped<gym_system.Application.ClassAttendanceProcessing.AdjacentSettlementService>();
             services.AddScoped<gym_system.Application.ClassAttendanceProcessing.ClassSettlementService>();
             services.AddScoped<gym_system.Domain.ClassAttendanceProcessing.IClassSettlementRepository,
                 ClassAttendanceProcessing.SqlClassSettlementRepository>();

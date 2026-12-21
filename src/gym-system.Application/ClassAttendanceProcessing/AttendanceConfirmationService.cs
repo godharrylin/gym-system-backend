@@ -65,7 +65,8 @@ public sealed class AttendanceConfirmationService(IClassAttendanceRepository att
         // A may start after a student has already left. Preserve the cutoff attendance fact,
         // while reflecting the last successful event within this class's tracking window.
         var laterEvents = history.Where(x => x.AffectsPresence && x.Outcome == "Succeeded"
-            && (x.Direction == 2 || (x.Direction == 1 && x.AdmissionKind == "Return"
+            && ((x.Direction == 2 && (x.AttendanceSn == null || x.AttendanceSn == row?.AttendanceSn))
+                || (x.Direction == 1 && x.AdmissionKind == "Return" && x.ResultCode is not ("CLASS_RETURN_CLOSED" or "CLASS_RETURN_LATE")
                 && x.AttendanceSn == row?.AttendanceSn))
             && x.RespondedAt > course.CutoffAt && x.RespondedAt <= course.ReturnUntil
             && x.RespondedAt <= now).OrderBy(x => x.RespondedAt).ToArray();

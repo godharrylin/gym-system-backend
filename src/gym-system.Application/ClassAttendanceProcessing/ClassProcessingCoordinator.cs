@@ -11,6 +11,104 @@ public sealed class ClassProcessingCoordinator(IClassAttendanceRepository attend
 {
     private readonly string owner = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
 
+    // Call outside the gate transaction. Never acquire or replace a class lease here.
+    public async Task<bool> SettleForEntryAsync(long itemSn, string student, CancellationToken ct)
+    {
+        while (true)
+        {
+            var result = await TrySettlePendingAsync(itemSn, student, ct);
+            if (result != null) return result.State == "Completed";
+            await unitOfWork.BeginAsync(ct);
+            SettlementProgress? progress;
+            try
+            {
+                progress = await work.GetSettlementProgressAsync(itemSn, student, clock.Now(), ct);
+                await unitOfWork.CommitAsync(ct);
+            }
+            catch { await unitOfWork.RollbackAsync(CancellationToken.None); throw; }
+            if (progress?.Running != true) return progress?.State == "Completed";
+            await Task.Delay(100, ct);
+        }
+    }
+
+    public async Task<AttendanceConfirmationResult?> TrySettlePendingAsync(long itemSn, string userId, CancellationToken ct)
+    {
+        if (!settings.Enabled) return null;
+        settings.Validate();
+        await unitOfWork.BeginAsync(ct);
+        ClassWorkItem? item = null;
+        var committing = false;
+        try
+        {
+            await attendance.LockCalendarAsync(ct);
+            var locked = await work.LockSettlementAsync(itemSn, userId, ct);
+            var now = clock.Now();
+            if (locked is not { } pair || pair.Item.State != "Pending" || pair.Item.Attempts >= 3
+                || pair.Job.State is not ("Pending" or "Running" or "Waiting")
+                || !pair.Job.SettlementDue(now) || pair.Job.StartAt.Date != now.Date
+                || DateOnly.FromDateTime(now) < settings.StartDate!.Value)
+            {
+                await unitOfWork.RollbackAsync(CancellationToken.None);
+                return null;
+            }
+            var course = await attendance.LockSessionAsync(pair.Job.SessionSn, ct);
+            if (course is null || course.Cancelled || course.StartAt != pair.Job.StartAt
+                || course.EndAt != pair.Job.EndAt
+                || (item = await work.BeginItemAsync(pair.Item, now, ct)) is null)
+            {
+                await unitOfWork.RollbackAsync(CancellationToken.None);
+                return null;
+            }
+            var result = await ProcessItemAsync(course, item, pair.Job, ct);
+            committing = true;
+            await unitOfWork.CommitAsync(ct);
+            return result;
+        }
+        catch (Exception error)
+        {
+            await unitOfWork.RollbackAsync(CancellationToken.None);
+            if (item != null && (committing || error is DuplicateClassDebitException)
+                && await VerifyCommittedAsync(item, ct) is { } existing) return existing;
+            if (error is DuplicateClassDebitException)
+                return new("NeedsReview", item?.AttendanceSn, "SETTLEMENT_USAGE_CONFLICT",
+                    "核銷衝突且無法確認個人結算已完成，請人工核對。");
+            throw;
+        }
+    }
+
+    private async Task<AttendanceConfirmationResult> ProcessItemAsync(CourseSessionWindow course,
+        ClassWorkItem item, ClassWorkJob job, CancellationToken ct)
+    {
+        var result = job.Phase == "B" ? await settlement.SettleAsync(course, item, ct, job: job)
+            : await confirmation.ConfirmAsync(course, item, ct);
+        await work.CompleteItemAsync(item, result.State, result.AttendanceSn,
+            result.Code, result.Message, result.BlockedBy, clock.Now(), ct);
+        return result;
+    }
+
+    private async Task<AttendanceConfirmationResult?> VerifyCommittedAsync(ClassWorkItem expected, CancellationToken ct)
+    {
+        await unitOfWork.BeginAsync(ct);
+        try
+        {
+            await attendance.LockCalendarAsync(ct);
+            var locked = await work.LockSettlementAsync(expected.ItemSn, expected.UserId, ct);
+            if (locked is not { } pair || pair.Job.JobSn != expected.JobSn) return null;
+            var course = await attendance.LockSessionAsync(pair.Job.SessionSn, ct);
+            if (course is null || course.Cancelled || course.StartAt != pair.Job.StartAt || course.EndAt != pair.Job.EndAt)
+                return null;
+            var result = await settlement.SettleAsync(course, pair.Item, ct, verifyOnly: true, job: pair.Job);
+            return pair.Item.State == "Completed" && pair.Item.AttendanceSn != null
+                && (expected.AttendanceSn == null || expected.AttendanceSn == pair.Item.AttendanceSn)
+                && result.State == "Completed" && result.AttendanceSn == pair.Item.AttendanceSn ? result : null;
+        }
+        finally
+        {
+            // Verification must never persist review flags or create dependencies.
+            await unitOfWork.RollbackAsync(CancellationToken.None);
+        }
+    }
+
     public async Task<int> RunOnceAsync(CancellationToken ct)
     {
         if (!settings.Enabled) return 0;
@@ -108,6 +206,7 @@ public sealed class ClassProcessingCoordinator(IClassAttendanceRepository attend
                 }
                 catch { await unitOfWork.RollbackAsync(CancellationToken.None); throw; }
                 if (item is null) continue;
+                var committing = false;
                 await unitOfWork.BeginAsync(ct);
                 try
                 {
@@ -115,17 +214,16 @@ public sealed class ClassProcessingCoordinator(IClassAttendanceRepository attend
                     var currentJob = await work.VerifyAndRenewLeaseAsync(id, token, clock.Now(), ct);
                     var course = await attendance.LockSessionAsync(currentJob.SessionSn, ct)
                         ?? throw new InvalidOperationException("Class session is missing.");
-                    var result = currentJob.Phase == "B"
-                        ? await settlement.SettleAsync(course, item, ct)
-                        : await confirmation.ConfirmAsync(course, item, ct);
-                    await work.CompleteItemAsync(item, result.State, result.AttendanceSn,
-                        result.Code, result.Message, result.BlockedBy, clock.Now(), ct);
+                    await ProcessItemAsync(course, item, currentJob, ct);
+                    committing = true;
                     await unitOfWork.CommitAsync(ct);
                 }
                 catch (OperationCanceledException) { await unitOfWork.RollbackAsync(CancellationToken.None); throw; }
                 catch (Exception error)
                 {
                     await unitOfWork.RollbackAsync(CancellationToken.None);
+                    if (job.Phase == "B" && (committing || error is DuplicateClassDebitException)
+                        && await VerifyCommittedAsync(item, ct) != null) continue;
                     logger.LogError(error, "Class work item failed. JobSn={JobSn} ItemSn={ItemSn}", id, item.ItemSn);
                     await unitOfWork.BeginAsync(ct);
                     try

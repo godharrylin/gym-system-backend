@@ -26,7 +26,7 @@ public sealed class GatePassageService(
     TurnstileSettings turnstileSettings,
     DeviceTestCommandGate commandGate,
     ILogger<GatePassageService> logger,
-    IClassAdmissionService? classes = null)
+    IClassAdmissionService? classes = null, ClassProcessingCoordinator? coordinator = null)
 {
     public Task<GatePassageResult> ExecuteAsync(
         GateDeviceAuthorization device, Guid requestId, string? phone, CancellationToken ct)
@@ -61,28 +61,45 @@ public sealed class GatePassageService(
             return RejectWithoutRecord(requestId, operation, "DEVICE_BUSY",
                 "三叉機正在處理另一筆進出場，請稍候。");
 
+        var ownsGate = true;
+        void ReleaseGate()
+        {
+            if (!ownsGate) return;
+            commandGate.Exit();
+            ownsGate = false;
+        }
+        bool AcquireGate() => ownsGate || (ownsGate = commandGate.TryEnter());
         try
         {
-            return await ProcessPassageAsync(operation, requestId, phone, ct);
+            return await ProcessPassageAsync(operation, requestId, phone, ReleaseGate, AcquireGate, ct);
         }
-        finally { commandGate.Exit(TimeSpan.FromSeconds(3)); }
+        finally { if (ownsGate) commandGate.Exit(TimeSpan.FromSeconds(3)); }
     }
 
     private async Task<GatePassageResult> ProcessPassageAsync(Operation operation, Guid requestId,
-        string? phone, CancellationToken ct)
+        string? phone, Action releaseGate, Func<bool> acquireGate, CancellationToken ct)
     {
-        var check = operation.Manual
+        Task<GymAccessEligibilityResult> Identify(CancellationToken token) => operation.Manual
             ? operation.Direction == GateDirection.Entry
-                ? await eligibility.IdentifyEntryByIdAsync(operation.StudentId!, ct)
-                : await eligibility.CheckExitByIdAsync(operation.StudentId!, ct)
+                ? eligibility.IdentifyEntryByIdAsync(operation.StudentId!, token)
+                : eligibility.CheckExitByIdAsync(operation.StudentId!, token)
             : operation.Direction == GateDirection.Entry
             ? classes is null
-                ? await eligibility.CheckEntryAsync(phone, ct)
-                : await eligibility.IdentifyEntryAsync(phone, ct)
-            : await eligibility.CheckExitAsync(phone, ct);
+                ? eligibility.CheckEntryAsync(phone, token)
+                : eligibility.IdentifyEntryAsync(phone, token)
+            : eligibility.CheckExitAsync(phone, token);
+        var check = await Identify(ct);
         var identity = Identity(check);
         var roles = JsonSerializer.Serialize(check.ActiveRoles.Select(x => x.ToString()));
         ClassPreparation? preparation = null;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var studentEntry = coordinator != null && check.RequiresClassAndReservationCheck && operation.Direction == GateDirection.Entry;
+        if (studentEntry)
+        {
+            releaseGate();
+            budget.CancelAfter(TimeSpan.FromSeconds(3));
+        }
+        var prepareToken = budget.Token;
         bool created;
         if (classes is null)
             created = await CreateAsync(operation, requestId, check.UserId, identity, roles, check.EvaluatedAt, ct);
@@ -93,11 +110,21 @@ public sealed class GatePassageService(
             {
                 // Calendar coordination precedes Requested insertion: A cannot deadlock on an
                 // uncommitted request while its sender waits for the same calendar lock.
-                await classes.LockAsync(ct);
-                created = await CreateAsync(operation, requestId, check.UserId, identity, roles, clock.Now(), ct);
+                await classes.LockAsync(prepareToken);
+                created = await CreateAsync(operation, requestId, check.UserId, identity, roles, clock.Now(), prepareToken);
                 if (created && check.RequiresClassAndReservationCheck && operation.Direction == GateDirection.Entry)
-                    preparation = await classes.PrepareEntryAsync(requestId, check.UserId!, ct);
+                    preparation = acquireGate()
+                        ? await classes.PrepareEntryAsync(requestId, check.UserId!, prepareToken)
+                        : new(false, "DEVICE_BUSY", "設備使用中，請稍後重新輸入電話。");
+                prepareToken.ThrowIfCancellationRequested();
                 await unitOfWork.CommitAsync(ct);
+            }
+            catch (OperationCanceledException) when (studentEntry && !ct.IsCancellationRequested)
+            {
+                await unitOfWork.RollbackAsync(CancellationToken.None);
+                releaseGate();
+                created = await CreateAsync(operation, requestId, check.UserId, identity, roles, clock.Now(), ct);
+                preparation = new(false, "PREVIOUS_SETTLEMENT_TIMEOUT", "等待逾時，請稍後重新輸入電話。");
             }
             catch (InvalidOperationException error) when (check.RequiresClassAndReservationCheck)
             {
@@ -132,6 +159,51 @@ public sealed class GatePassageService(
                 "學生進場仍需完成課程時段與額度占用驗證，目前不開門。", false, false, false,
                 check.EvaluatedAt, "Awaiting stage 03/04 class/reservation authorization.", ct);
 
+        if (preparation?.SettlementItemSn is long itemSn && coordinator != null)
+        {
+            releaseGate();
+            try
+            {
+                var settled = await coordinator.SettleForEntryAsync(itemSn, check.UserId!, budget.Token);
+                budget.Token.ThrowIfCancellationRequested();
+                if (settled)
+                {
+                    var refreshed = await Identify(budget.Token);
+                    budget.Token.ThrowIfCancellationRequested();
+                    if (refreshed.UserId != check.UserId || !refreshed.BasicEligibilityPassed || !refreshed.RequiresClassAndReservationCheck)
+                        preparation = new(false, "CLASS_IDENTITY_CHANGED", "學生資格已變更，請重新確認。");
+                    else
+                    {
+                        await unitOfWork.BeginAsync(budget.Token);
+                        try
+                        {
+                            await classes!.LockAsync(budget.Token);
+                            preparation = acquireGate()
+                                ? await classes.ResumeEntryAsync(requestId, check.UserId!, preparation, budget.Token)
+                                : new(false, "DEVICE_BUSY", "設備使用中，請稍後重新輸入電話。");
+                            budget.Token.ThrowIfCancellationRequested();
+                            await unitOfWork.CommitAsync(budget.Token);
+                        }
+                        catch { await unitOfWork.RollbackAsync(CancellationToken.None); throw; }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                preparation = new(false, "PREVIOUS_SETTLEMENT_TIMEOUT", "等待前堂結算逾時，請稍後重新輸入電話。");
+            }
+            catch (OperationCanceledException)
+            {
+                await FinishAsync(operation, check, requestId, "Denied", "REQUEST_CANCELLED", "本次進場已取消。",
+                    false, false, false, clock.Now(), null, CancellationToken.None);
+                throw;
+            }
+            catch (Exception error)
+            {
+                logger.LogWarning(error, "Settlement or resumed entry failed. RequestId={RequestId}", requestId);
+                preparation = new(false, "CLASS_PREPARATION_REJECTED", "前堂結算或進場資格需要確認，請洽工作人員。");
+            }
+        }
         if (preparation is { Allowed: false })
             return await FinishAsync(operation, check, requestId, "Denied", preparation.Code, preparation.Message,
                 false, false, false, clock.Now(), null, ct);
@@ -174,7 +246,7 @@ public sealed class GatePassageService(
         await unitOfWork.BeginAsync(ct);
         try
         {
-            if (classes is not null)
+            if (classes is not null && code != "PREVIOUS_SETTLEMENT_TIMEOUT")
             {
                 await classes.LockAsync(ct);
                 if (check.UserId is not null && (operation.Direction == GateDirection.Exit
