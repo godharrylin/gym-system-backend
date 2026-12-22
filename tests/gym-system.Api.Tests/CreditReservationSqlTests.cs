@@ -18,6 +18,32 @@ namespace gym_system.Api.Tests;
 public sealed class CreditReservationSqlTests
 {
     [SqlServerFact]
+    public async Task FreshAttendanceCanReserveAndFixAtTheSameSubMillisecondTime()
+    {
+        // Exercise both SQL datetime's legacy rounding and datetime2(3)'s rounding
+        // up, including a value that would otherwise round into the next second.
+        foreach (var ticks in new[] { 18000, 1236000, 9996000 })
+        {
+            await using var f = new Fixture();
+            await f.InitializeAdmission();
+            await f.AddGateEvent(1, f.Now);
+            f.Tickets.Clock.Value = f.Now.AddMinutes(6).AddTicks(ticks);
+            var expected = f.Now.AddTicks(-(f.Now.Ticks % TimeSpan.TicksPerMillisecond));
+
+            Assert.Equal("ATTENDANCE_CONFIRMED", (await f.Confirm()).Code);
+            var hold = Assert.Single(await f.Holds());
+            Assert.Equal(CreditReservationState.Fixed, hold.State);
+            Assert.Equal(expected, hold.CreatedAt);
+            Assert.Equal(expected, hold.FixedAt);
+            Assert.Equal(expected, hold.UpdatedAt);
+            Assert.Equal("ATTENDANCE_ALREADY_CONFIRMED", (await f.Confirm()).Code);
+            Assert.Equal(hold, Assert.Single(await f.Holds()));
+            Assert.Equal(1, (await f.Tickets.Pass(f.Pass.Sn)).Remaining);
+            Assert.Equal(0, await f.UsageCount());
+        }
+    }
+
+    [SqlServerFact]
     public async Task MissingSessionJobIsReviewedOnceAndDoesNotBlockAnotherDueJob()
     {
         await using var f = new Fixture();

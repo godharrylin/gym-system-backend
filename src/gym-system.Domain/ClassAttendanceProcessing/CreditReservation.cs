@@ -35,6 +35,7 @@ public sealed record CreditReservation
         DateTime createdAt, string sourceType, string sourceKey,
         long? previousReservationSn = null)
     {
+        createdAt = ProcessingTime(createdAt);
         return new CreditReservation
         {
             AttendanceSn = attendanceSn, PassSn = passSn, IdempotencyKey = idempotencyKey,
@@ -46,6 +47,7 @@ public sealed record CreditReservation
 
     public CreditReservation Fix(DateTime at)
     {
+        at = ProcessingTime(at);
         RequireState(CreditReservationState.Reserved);
         RequireTime(at);
         return (this with { State = CreditReservationState.Fixed, FixedAt = at, UpdatedAt = at }).Validated();
@@ -53,6 +55,7 @@ public sealed record CreditReservation
 
     public CreditReservation RequireReview(DateTime at, string code, string message)
     {
+        at = ProcessingTime(at);
         if (State is not (CreditReservationState.Reserved or CreditReservationState.Fixed))
             throw new InvalidOperationException("Only a live reservation can enter review.");
         RequireTime(at);
@@ -63,6 +66,7 @@ public sealed record CreditReservation
     // Only call after evidence has been revalidated; this method grants no authorization.
     public CreditReservation RestoreReviewedState(DateTime at)
     {
+        at = ProcessingTime(at);
         RequireState(CreditReservationState.NeedsReview);
         RequireTime(at);
         return (this with { State = ReviewFromState!.Value, ReviewFromState = null, UpdatedAt = at }).Validated();
@@ -70,6 +74,7 @@ public sealed record CreditReservation
 
     public CreditReservation Release(DateTime at, string code, string message)
     {
+        at = ProcessingTime(at);
         if (State != CreditReservationState.Reserved
             && !(State == CreditReservationState.NeedsReview && ReviewFromState == CreditReservationState.Reserved))
             throw new InvalidOperationException("A fixed attendance cannot be released by ordinary exit/failure handling.");
@@ -81,6 +86,7 @@ public sealed record CreditReservation
     // This transition alone does not debit a pass; settlement must persist both atomically.
     public CreditReservation Consume(DateTime at, int usageSn)
     {
+        at = ProcessingTime(at);
         RequireState(CreditReservationState.Fixed);
         RequireTime(at);
         if (usageSn <= 0) throw new ArgumentOutOfRangeException(nameof(usageSn));
@@ -122,6 +128,12 @@ public sealed record CreditReservation
     {
         if (State != expected) throw new InvalidOperationException($"Expected {expected}, got {State}.");
     }
+
+    // Actual transition times are stored as datetime2(3). Truncate before persistence
+    // and comparison so a SQL round trip cannot move a transition into the future.
+    // This does not change the business cutoff or waive backdated transitions.
+    private static DateTime ProcessingTime(DateTime at)
+        => at.AddTicks(-(at.Ticks % TimeSpan.TicksPerMillisecond));
 
     private void RequireTime(DateTime at)
     {

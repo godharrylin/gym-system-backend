@@ -21,7 +21,7 @@ internal sealed class SqlCreditReservationRepository(ISqlSession session) : ICre
     {
         if (session.Transaction is null)
             throw new InvalidOperationException("Credit reservation operations require a caller-owned transaction.");
-        return new(sql, parameters, session.Transaction, cancellationToken: ct);
+        return new(sql, ClassProcessingSqlParameters.Create(parameters), session.Transaction, cancellationToken: ct);
     }
 
     public Task<CreditPassCapacity?> LockPassAsync(string studentId, int passSn, CancellationToken ct)

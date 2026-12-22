@@ -10,6 +10,40 @@ public sealed class CreditReservationTests
         10, 20, "GATE:stable-request:10:20", Now,
         CreditReservationSource.GateRequest, CreditReservationSource.GateKey(Guid.NewGuid()));
 
+    [Theory]
+    [InlineData(18000)]
+    [InlineData(1236000)]
+    [InlineData(9996000)]
+    public void TransitionTimesUseStoragePrecisionAndPreserveEarlierMillisecondRejection(long ticks)
+    {
+        var at = Now.AddTicks(ticks);
+        var expected = at.AddTicks(-(at.Ticks % TimeSpan.TicksPerMillisecond));
+        var reserved = CreditReservation.Reserve(10, 20, "A:100:20", at,
+            CreditReservationSource.ClassWorkItem, CreditReservationSource.NumberKey(100));
+        var stored = CreditReservation.Rehydrate(reserved.ToData() with { ReservationSn = 100 });
+        Assert.Equal(expected, stored.CreatedAt);
+        Assert.Equal(expected, stored.UpdatedAt);
+        var earlier = expected.AddTicks(-1);
+        Assert.Throws<ArgumentException>(() => stored.Fix(earlier));
+        Assert.Throws<ArgumentException>(() => stored.Release(earlier, "EXIT", "Left."));
+        Assert.Throws<ArgumentException>(() => stored.RequireReview(earlier, "UNKNOWN", "Check."));
+
+        var fixedHold = stored.Fix(at);
+        Assert.Equal(expected, fixedHold.FixedAt);
+        Assert.Throws<ArgumentException>(() => fixedHold.Consume(earlier, 30));
+        var consumed = fixedHold.Consume(at, 30);
+        Assert.Equal(expected, consumed.ConsumedAt);
+        Assert.Equal(expected, consumed.UpdatedAt);
+
+        var review = stored.RequireReview(at, "UNKNOWN", "Check.");
+        Assert.Equal(expected, review.UpdatedAt);
+        Assert.Throws<ArgumentException>(() => review.RestoreReviewedState(earlier));
+        Assert.Equal(expected, review.RestoreReviewedState(at).UpdatedAt);
+        var released = stored.Release(at, "EXIT", "Left.");
+        Assert.Equal(expected, released.ReleasedAt);
+        Assert.Equal(expected, released.UpdatedAt);
+    }
+
     [Fact]
     public void ConsumptionStopsHoldingOnlyAfterFixedReservationGetsUsageRecord()
     {
