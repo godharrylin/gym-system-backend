@@ -21,12 +21,13 @@ internal sealed class SqlAttendanceLog(ISqlConnectionFactory factory, IClock clo
                          WHEN d.operation_kind='CustomerGate' OR (d.operation_kind IS NULL AND d.method='Phone') THEN N'電話輸入'
                          WHEN d.operation_kind='ManualGate' OR (d.operation_kind IS NULL AND d.method='Manual_Open') THEN N'手動輸入'
                          ELSE N'未知' END AS Method,
-                    COALESCE(d.outcome, CASE WHEN d.is_success=1 THEN 'Succeeded' ELSE 'Unknown' END) AS Outcome
+                    COALESCE(d.outcome, CASE WHEN d.is_success=1 THEN 'Succeeded' ELSE 'Unknown' END) AS Outcome,
+                    d.result_code AS ResultCode
                 FROM dbo.device_record d
                 LEFT JOIN dbo.users u ON u.usr_id=d.usr_id
                 WHERE d.direction IN (1,2) AND (d.is_simulated=0 OR d.is_simulated IS NULL)
             )
-            SELECT TOP (21) Id, RequestedAt, Direction, Name, Phone, Method, Outcome FROM logs
+            SELECT TOP (21) Id, RequestedAt, Direction, Name, Phone, Method, Outcome, ResultCode FROM logs
             WHERE (@name='' OR CHARINDEX(@name,Name)>0)
               AND (@beforeId IS NULL OR RequestedAt<@beforeTime
                    OR (RequestedAt IS NULL AND @beforeTime IS NOT NULL)
