@@ -76,7 +76,11 @@ internal sealed class SqlScheduleAttendanceSynchronizer(
                         sdt_att_record_upd_by_staff=@operatorId,
                         sdt_att_record_remark=CONCAT(sdt_att_record_remark,N' [CLASS_CANCELLED] 課程開課前取消。')
                     WHERE sdt_att_record_sn=@AttendanceSn AND user_id=@UserId;
-                    """, new { person.AttendanceSn, person.UserId, changedAt, operatorId }, ct));
+                    """, ClassProcessingSqlParameters.Create(new
+                    {
+                        person.AttendanceSn, person.UserId,
+                        changedAt = ClassProcessingTime.ToMilliseconds(changedAt), operatorId
+                    }), ct));
             }
             await sql.Connection.ExecuteAsync(Command("""
                 UPDATE i SET processing_state='Skipped', blocked_by_item_sn=NULL, next_attempt_at=NULL,

@@ -63,6 +63,14 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
         return row;
     }
 
+    // Validate the original snapshot first so truncation cannot hide a backdated update.
+    private static DynamicParameters AttendanceParameters(StudentClassAttendance value)
+        => ClassProcessingSqlParameters.Create(value with
+        {
+            CreatedAt = ClassProcessingTime.ToMilliseconds(value.CreatedAt),
+            UpdatedAt = ClassProcessingTime.ToMilliseconds(value.UpdatedAt)
+        });
+
     public async Task<StudentClassAttendance> InsertAttendanceAsync(StudentClassAttendance value, CancellationToken ct)
     {
         value.Validate();
@@ -77,7 +85,7 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
             OUTPUT inserted.sdt_att_record_sn
             VALUES (@UserId,@SessionSn,@Status,@Eligibility,@PassId,@CreatedAt,@UpdatedAt,
                 @CheckInAt,@CheckOutAt,@Remark,@CheckInEvidenceSource,@CheckInEvidenceSn,'System_IO','SYSTEM');
-            """, value, ct));
+            """, AttendanceParameters(value), ct));
         return (await FindAttendanceAsync(id, ct))!;
     }
 
@@ -99,7 +107,7 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
                 sdt_att_record_check_in_evidence_sn=@CheckInEvidenceSn,
                 sdt_att_record_upd_source='System_IO',sdt_att_record_upd_by_staff='SYSTEM'
             WHERE sdt_att_record_sn=@AttendanceSn AND user_id=@UserId AND cls_scdle_arnge_sn=@SessionSn;
-            """, value, ct));
+            """, AttendanceParameters(value), ct));
         if (count != 1) throw new InvalidOperationException("Attendance update did not affect exactly one row.");
         return (await FindAttendanceAsync(value.AttendanceSn, ct))!;
     }

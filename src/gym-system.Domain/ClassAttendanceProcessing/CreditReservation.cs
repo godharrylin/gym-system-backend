@@ -133,7 +133,7 @@ public sealed record CreditReservation
     // and comparison so a SQL round trip cannot move a transition into the future.
     // This does not change the business cutoff or waive backdated transitions.
     private static DateTime ProcessingTime(DateTime at)
-        => at.AddTicks(-(at.Ticks % TimeSpan.TicksPerMillisecond));
+        => ClassProcessingTime.ToMilliseconds(at);
 
     private void RequireTime(DateTime at)
     {

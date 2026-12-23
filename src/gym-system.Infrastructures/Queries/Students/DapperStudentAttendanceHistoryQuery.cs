@@ -17,6 +17,7 @@ internal sealed class DapperStudentAttendanceHistoryQuery(ISqlConnectionFactory 
                    a.sdt_att_record_check_in_evidence_source AS CheckInEvidenceSource,
                    a.sdt_att_record_check_in_evidence_sn AS CheckInEvidenceSn,
                    a.sdt_att_record_chk_out_time AS CheckOutAt,
+                   CAST(CASE WHEN a.sdt_att_record_ticket_eligibility_state='Eligible' THEN 1 ELSE 0 END AS bit) AS IsEligible,
                    a.sdt_att_record_ticket_id AS TicketId,
                    COALESCE(k.ticket_plan_kind_cname, oi.order_items_name) AS TicketName,
                    CASE WHEN aj.processing_state='NeedsReview'
@@ -55,10 +56,24 @@ internal sealed class DapperStudentAttendanceHistoryQuery(ISqlConnectionFactory 
             LEFT JOIN dbo.class_processing_item bi ON bi.job_sn = bj.job_sn AND bi.user_id = a.user_id
             WHERE a.user_id = @studentId
             ORDER BY c.cls_scdle_arnge_st DESC, a.sdt_att_record_sn DESC;
+
+            SELECT responded_at AS EventAt, direction AS Direction, attendance_sn AS AttendanceSn,
+                   'Device' AS Source, CAST(device_record_sn AS bigint) AS EvidenceSn, admission_kind AS Kind
+            FROM dbo.device_record
+            WHERE usr_id=@studentId AND is_simulated=0 AND affects_presence=1
+              AND outcome='Succeeded' AND responded_at IS NOT NULL
+              AND (result_code IS NULL OR result_code NOT IN ('CLASS_RETURN_CLOSED','CLASS_RETURN_LATE'))
+            UNION ALL
+            SELECT corrected_at, CASE WHEN after_presence='Inside' THEN 1 ELSE 2 END,
+                   attendance_sn, 'Manual', correction_sn, 'Manual'
+            FROM dbo.sdt_presence_correction_log
+            WHERE user_id=@studentId AND after_presence IN ('Inside','Outside');
             """;
         using var connection = factory.CreateConnection();
-        var rows = await connection.QueryAsync<StudentAttendanceHistoryRow>(
+        using var results = await connection.QueryMultipleAsync(
             new CommandDefinition(sql, new { studentId }, cancellationToken: ct));
-        return rows.AsList();
+        var rows = (await results.ReadAsync<StudentAttendanceHistoryRow>()).AsList();
+        AttendanceExitHistory.Apply(rows, await results.ReadAsync<AttendancePassage>());
+        return rows;
     }
 }

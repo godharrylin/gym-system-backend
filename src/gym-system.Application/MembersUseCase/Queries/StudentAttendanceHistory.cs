@@ -10,6 +10,8 @@ public sealed class StudentAttendanceHistoryRow
     public string? CheckInEvidenceSource { get; set; }
     public long? CheckInEvidenceSn { get; set; }
     public DateTime? CheckOutAt { get; set; }
+    public bool IsEligible { get; set; }
+    public bool ContinuedToNextClass { get; set; }
     public string? TicketId { get; set; }
     public string? TicketName { get; set; }
     public string? ConfirmationState { get; set; }

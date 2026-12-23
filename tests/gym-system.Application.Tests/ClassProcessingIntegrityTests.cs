@@ -10,6 +10,19 @@ namespace gym_system.Aplication.Tests;
 public sealed class ClassProcessingIntegrityTests
 {
     [Fact]
+    public void AttendanceRejectsBackdatingEvenWithinOneMillisecondAndIdentifiesBadTickets()
+    {
+        var at = new DateTime(2099, 9, 6, 12, 0, 0).AddTicks(9996000);
+        Assert.Equal(at.AddTicks(-6000), ClassProcessingTime.ToMilliseconds(at));
+        var row = new StudentClassAttendance(1, "student", 1, "CheckIn", "Eligible", "pass", at, at);
+        row.Validate();
+        Assert.Equal(nameof(row.UpdatedAt), Assert.Throws<ArgumentException>(
+            () => (row with { UpdatedAt = at.AddTicks(-1) }).Validate()).ParamName);
+        Assert.Equal(nameof(row.PassId), Assert.Throws<ArgumentException>(
+            () => (row with { PassId = null }).Validate()).ParamName);
+    }
+
+    [Fact]
     public async Task TransientInitializationFailureDefersOnlyItsJob()
     {
         var now = new DateTime(2099, 9, 6, 12, 0, 0);

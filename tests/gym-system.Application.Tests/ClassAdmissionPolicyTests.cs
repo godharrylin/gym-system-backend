@@ -32,11 +32,37 @@ public sealed class ClassAdmissionPolicyTests
     [InlineData(0, true)]
     [InlineData(600000, true)]
     [InlineData(600001, false)]
-    [InlineData(-1, false)]
-    public void RegularEntryIncludesExactlyTheTenthMinute(int milliseconds, bool allowed)
+    [InlineData(-1, true)]
+    [InlineData(-600000, true)]
+    [InlineData(-600001, false)]
+    public void EntryIncludesBothTenMinuteBoundaries(int milliseconds, bool allowed)
     {
         var course = Course(1, 19);
         Assert.Equal(allowed, ClassAdmissionPolicy.Select(course.StartAt.AddMilliseconds(milliseconds), [course], []).Allowed);
+    }
+
+    [Theory]
+    [InlineData(5, -5, true)]
+    [InlineData(5, 0, false)]
+    [InlineData(10, 0, false)]
+    [InlineData(11, 1, true)]
+    [InlineData(15, 7, true)]
+    [InlineData(15, 10, true)]
+    [InlineData(15, 11, false)]
+    [InlineData(20, 10, true)]
+    [InlineData(25, 15, false)]
+    public void OverlapSelectsByPermitAndHandover(int gap, int offset, bool canReturn)
+    {
+        var first = Course(1, 18);
+        var second = Course(2, 19, gap);
+        var now = first.EndAt.AddMinutes(offset);
+        var newcomer = ClassAdmissionPolicy.Select(now, [second, first], []);
+        Assert.Equal(second, newcomer.Session);
+        Assert.Equal(ClassAdmissionKind.PreEntry, newcomer.Kind);
+        var returning = ClassAdmissionPolicy.Select(now, [first, second], [new(1, true, true)]);
+        Assert.Equal(canReturn ? first : second, returning.Session);
+        Assert.Equal(canReturn ? ClassAdmissionKind.Return : ClassAdmissionKind.PreEntry, returning.Kind);
+        Assert.False(ClassAdmissionPolicy.Select(now, [first, second with { Cancelled = true }], []).Allowed);
     }
 
     [Fact]

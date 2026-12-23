@@ -1,6 +1,7 @@
 using Dapper;
 using gym_system.Application.ClassAttendanceProcessing;
 using gym_system.Application.GymAccessUseCase;
+using gym_system.Application.MembersUseCase.Queries;
 using gym_system.Application.DevicesUseCase;
 using gym_system.Application.TicketsUseCase.Queries;
 using gym_system.Application.TicketsUseCase.Services;
@@ -17,6 +18,48 @@ namespace gym_system.Api.Tests;
 [Collection("Ticket SQL")]
 public sealed class CreditReservationSqlTests
 {
+    [SqlServerFact]
+    public async Task ContinuousAttendanceCreatesMissingRowsAtSubMillisecondTimes()
+    {
+        foreach (var type in new[] { "PACK", "M_PASS" })
+        {
+            await using var f = new Fixture();
+            await f.InitializeAdmission(type);
+            using var c = f.Tickets.Open();
+            if (type == "PACK")
+                Assert.Equal(1, await c.ExecuteAsync("""
+                    UPDATE dbo.sdt_ticket_pass SET credits_total=3,credits_remaining=3
+                    WHERE pass_sn=@pass AND owner_id=@student;
+                    """, new { pass = f.Pass.Sn, student = f.Student }));
+            var end = f.Now.AddMinutes(55);
+            // Only the first session has Pending. A must insert and confirm each subsequent row.
+            await f.AddUnmarkedSession(end.AddMinutes(5));
+            await f.AddUnmarkedSession(end.AddMinutes(70));
+            await f.FixAttendance();
+            var second = end.AddMinutes(16).AddTicks(2718000);
+            var third = end.AddMinutes(81).AddTicks(2720000);
+            foreach (var at in new[] { end, second, end.AddMinutes(65), third, end.AddMinutes(141) })
+            {
+                f.Tickets.Clock.Value = at;
+                await f.RunCoordinator();
+            }
+            var rows = await f.Tickets.Transaction(sp => sp.GetRequiredService<IClassAttendanceRepository>()
+                .GetAttendancesAsync(f.Student, DateOnly.FromDateTime(end), default));
+            var ordered = rows.OrderBy(x => x.CreatedAt).ToArray();
+            Assert.Equal(3, ordered.Length);
+            Assert.Equal(end.AddMinutes(16).AddMilliseconds(271), ordered[1].CreatedAt);
+            Assert.Equal(third, ordered[2].CreatedAt);
+            Assert.All(ordered.Skip(1), x => Assert.Equal(x.CreatedAt, x.UpdatedAt));
+            foreach (var row in ordered)
+            {
+                Assert.True(row.ConfirmedEligible);
+                Assert.Equal(type == "PACK" ? 1 : 0, await c.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(*) FROM dbo.sdt_ticket_usage_log WHERE attendance_sn=@sn AND usage_action='Consume'",
+                    new { sn = row.AttendanceSn }));
+            }
+        }
+    }
+
     [SqlServerFact]
     public async Task FreshAttendanceCanReserveAndFixAtTheSameSubMillisecondTime()
     {
@@ -532,11 +575,158 @@ public sealed class CreditReservationSqlTests
             f.Tickets.Clock.Value = end.AddMinutes(minutes);
             await f.RunCoordinator();
         }
+        var departed = end.AddMinutes(142);
+        await f.AddGateEvent(2, departed);
+        using var scope = f.Tickets.Provider.CreateScope();
+        var history = await scope.ServiceProvider.GetRequiredService<IStudentAttendanceHistoryQuery>()
+            .GetAsync(f.Student, default);
+        Assert.Equal(3, history.Count);
+        Assert.Equal(departed, history[0].CheckOutAt);
+        Assert.False(history[0].ContinuedToNextClass);
+        Assert.All(history.Skip(1), row =>
+        {
+            Assert.True(row.ContinuedToNextClass);
+            Assert.Null(row.CheckOutAt);
+        });
         foreach (var context in f.Contexts)
             Assert.Equal(1, await c.ExecuteScalarAsync<int>(
                 "SELECT COUNT(*) FROM dbo.sdt_ticket_usage_log WHERE attendance_sn=@sn AND usage_action='Consume'",
                 new { sn=context.Attendance }));
         Assert.Equal(0, (await f.Tickets.Pass(f.Pass.Sn)).Remaining);
+    }
+
+    private sealed class GateClock(Fixture fixture) : TimeProvider
+    {
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => fixture.Now.Ticks;
+        public override DateTimeOffset GetUtcNow() => new DateTimeOffset(fixture.Now, TimeSpan.FromHours(8)).ToUniversalTime();
+    }
+
+    private sealed class HeldDoor : ITurnstileCommandClient
+    {
+        public readonly TaskCompletionSource Sent = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Calls;
+
+        public async Task<TurnstileCommandResult> OpenDoorAsync(int sn, int door, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Calls);
+            Sent.TrySetResult();
+            await Release.Task.WaitAsync(TimeSpan.FromSeconds(15), ct);
+            return TurnstileCommandResult.Accepted(false);
+        }
+
+        public Task<TurnstileCommandResult> QueryStatusAsync(int sn, CancellationToken ct) => throw new NotSupportedException();
+    }
+
+    [SqlServerFact]
+    public Task TwoStudentsReturnAndPreEnterThenExitDuringOverlap() => CheckSharedGateOverlap(false);
+
+    [SqlServerFact]
+    public Task PreviousStudentExitsWhileNextStudentEntersDuringOverlap() => CheckSharedGateOverlap(true);
+
+    private static async Task CheckSharedGateOverlap(bool oppositeDirections)
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        var end = f.Now.AddMinutes(55);
+        var next = await f.AddNextClassAndNewcomer(end.AddMinutes(5));
+        await f.FixAttendance();
+        using var c = f.Tickets.Open();
+        var gate = new DeviceTestCommandGate(new GateClock(f));
+        var hardware = new ManualCommand(() => TurnstileCommandResult.Accepted(false));
+        var first = f.Contexts[0];
+        var pair = new { a = f.Student, b = next.User, one = first.Session, two = next.Session };
+
+        async Task Compete(string leader, GateDirection direction, string follower, GateDirection other)
+        {
+            var door = new HeldDoor();
+            var pending = f.ExecuteManualGate(door, direction, Guid.NewGuid(), gate, leader);
+            var busy = Guid.NewGuid();
+            var cooldown = Guid.NewGuid();
+            try
+            {
+                await Task.WhenAny(door.Sent.Task, pending).WaitAsync(TimeSpan.FromSeconds(10));
+                if (pending.IsCompleted) Assert.Fail("No dispatch: " + (await pending).Code);
+                Assert.Equal("Processing", gate.Status().State);
+                var denied = await f.ExecuteManualGate(door, other, busy, gate, follower);
+                Assert.Equal("DEVICE_BUSY", denied.Code);
+                Assert.Equal(1, door.Calls);
+            }
+            finally
+            {
+                door.Release.TrySetResult();
+                await pending;
+            }
+            Assert.True((await pending).Succeeded, (await pending).Code);
+            f.Tickets.Clock.Value = f.Now.AddMilliseconds(2999);
+            Assert.Equal("Cooldown", gate.Status().State);
+            Assert.Equal("DEVICE_BUSY", (await f.ExecuteManualGate(door, other, cooldown, gate, follower)).Code);
+            Assert.Equal(1, door.Calls);
+            Assert.Equal(0, await c.ExecuteScalarAsync<int>(
+                "SELECT COUNT(*) FROM dbo.device_record WHERE request_id IN (@busy,@cooldown)", new { busy, cooldown }));
+            if (follower == next.User)
+                Assert.Equal(0, await c.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(*) FROM dbo.sdt_att_record WHERE user_id=@b", pair));
+            f.Tickets.Clock.Value = f.Now.AddMilliseconds(1);
+            Assert.Equal("Ready", gate.Status().State);
+            var retry = await f.ExecuteManualGate(door, other, Guid.NewGuid(), gate, follower);
+            Assert.True(retry.Succeeded, retry.Code);
+            Assert.Equal(2, door.Calls);
+        }
+
+        if (!oppositeDirections)
+        {
+            f.Tickets.Clock.Value = end.AddMinutes(-4);
+            Assert.True((await f.ExecuteManualGate(hardware, GateDirection.Exit, sharedGate: gate)).Succeeded);
+        }
+        f.Tickets.Clock.Value = end.AddMinutes(-3);
+        await Compete(f.Student, oppositeDirections ? GateDirection.Exit : GateDirection.Entry,
+            next.User, GateDirection.Entry);
+        var rows = (await c.QueryAsync<(string User, int Session, string Status, string State)>("""
+            SELECT a.user_id, a.cls_scdle_arnge_sn, a.sdt_att_record_status, r.reservation_state
+            FROM dbo.sdt_att_record a LEFT JOIN dbo.sdt_ticket_credit_reservation r
+                ON r.attendance_sn=a.sdt_att_record_sn
+            WHERE a.user_id IN (@a,@b) AND a.cls_scdle_arnge_sn IN (@one,@two);
+            """, pair)).ToArray();
+        Assert.Equal(2, rows.Length);
+        Assert.Contains((f.Student, first.Session, oppositeDirections ? "CheckOut" : "CheckIn", "Fixed"), rows);
+        Assert.Contains((next.User, next.Session, "Pending", "Reserved"), rows);
+        var entries = (await c.QueryAsync<(string User, int Session, string Kind)>("""
+            SELECT d.usr_id,a.cls_scdle_arnge_sn,d.admission_kind
+            FROM dbo.device_record d JOIN dbo.sdt_att_record a ON a.sdt_att_record_sn=d.attendance_sn
+            WHERE d.usr_id IN (@a,@b) AND d.direction=1 AND d.outcome='Succeeded' AND d.operation_kind='ManualGate';
+            """, pair)).ToArray();
+        Assert.Equal(oppositeDirections ? 1 : 2, entries.Length);
+        if (!oppositeDirections) Assert.Contains((f.Student, first.Session, "Return"), entries);
+        Assert.Contains((next.User, next.Session, "PreEntry"), entries);
+
+        f.Tickets.Clock.Value = end.AddMinutes(-2);
+        if (oppositeDirections)
+            Assert.True((await f.ExecuteManualGate(hardware, GateDirection.Exit, sharedGate: gate, studentId: next.User)).Succeeded);
+        else
+            await Compete(next.User, GateDirection.Exit, f.Student, GateDirection.Exit);
+
+        var exits = (await c.QueryAsync<(string User, int Session, string Status, DateTime At, string State)>("""
+            SELECT a.user_id,a.cls_scdle_arnge_sn,a.sdt_att_record_status,a.sdt_att_record_chk_out_time,r.reservation_state
+            FROM dbo.sdt_att_record a JOIN dbo.sdt_ticket_credit_reservation r ON r.attendance_sn=a.sdt_att_record_sn
+            WHERE a.user_id IN (@a,@b) AND a.cls_scdle_arnge_sn IN (@one,@two);
+            """, pair)).ToArray();
+        Assert.Equal(2, exits.Length);
+        Assert.Contains((f.Student, first.Session, "CheckOut",
+            oppositeDirections ? end.AddMinutes(-3) : end.AddMinutes(-2).AddSeconds(3), "Fixed"), exits);
+        Assert.Contains((next.User, next.Session, "Cancelled", end.AddMinutes(-2), "Released"), exits);
+        Assert.Equal(0, await f.UsageCount());
+        foreach (var minute in new[] { 0, 16, 76 })
+        {
+            f.Tickets.Clock.Value = end.AddMinutes(minute);
+            await f.RunCoordinator();
+        }
+        Assert.Equal(1, await f.UsageCount());
+        Assert.Equal(0, (await f.Tickets.Pass(f.Pass.Sn)).Remaining);
+        Assert.Equal(1, (await f.Tickets.Pass(next.Pass.Sn)).Remaining);
+        Assert.Equal(0, await c.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM dbo.sdt_ticket_usage_log WHERE pass_id=@id", new { id = next.Pass.Id }));
     }
 
     [SqlServerFact]
@@ -1113,6 +1303,22 @@ public sealed class CreditReservationSqlTests
     }
 
     [SqlServerFact]
+    public async Task FirstCoursePreEntryBindsAndReservesExactlyTenMinutesBeforeStart()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission(startOffsetMinutes: 10);
+        var request = await f.AddGateEvent(1, f.Now, "Requested");
+        Assert.True((await f.Prepare(request)).Allowed);
+        var context = await f.Tickets.Transaction(sp => sp.GetRequiredService<IClassAttendanceRepository>()
+            .GetRequestContextAsync(request, f.Student, default));
+        Assert.Equal("PreEntry", context?.Kind);
+        Assert.Equal(CreditReservationState.Reserved, Assert.Single(await f.Holds()).State);
+        await f.CompleteGate(request, "Failed");
+        Assert.Equal(CreditReservationState.Released, Assert.Single(await f.Holds()).State);
+        Assert.Equal(1, (await f.Tickets.Pass(f.Pass.Sn)).Remaining);
+    }
+
+    [SqlServerFact]
     public async Task GatePreparationStoresExactContextAndFailureReleasesOnlyNewHold()
     {
         await using var f = new Fixture();
@@ -1657,12 +1863,15 @@ public sealed class CreditReservationSqlTests
         private readonly List<int> sessions = [];
         private readonly List<int> attendances = [];
         private readonly HashSet<string> ownedStudents = [];
-        private readonly HashSet<Guid> manualRequests = [];
+        private readonly Dictionary<Guid, string> manualRequests = [];
+        private readonly List<(int Session, string User)> dynamicAttendances = [];
         public string? ManualOperator { get; private set; }
 
         public async Task<GatePassageResult> ExecuteManualGate(ITurnstileCommandClient commands, GateDirection direction, Guid? requestId = null,
-            DeviceTestCommandGate? sharedGate = null)
+            DeviceTestCommandGate? sharedGate = null, string? studentId = null)
         {
+            var subject = studentId ?? Student;
+            if (!ownedStudents.Contains(subject)) throw new InvalidOperationException("Unknown fixture student.");
             if (ManualOperator is null)
             {
                 ManualOperator = await Tickets.AddStudent();
@@ -1674,7 +1883,7 @@ public sealed class CreditReservationSqlTests
                     """, new { admin = ManualOperator, now = Now }));
             }
             var id = requestId ?? Guid.NewGuid();
-            manualRequests.Add(id);
+            manualRequests.TryAdd(id, subject);
             using var scope = Tickets.Provider.CreateScope();
             var sp = scope.ServiceProvider;
             var identity = new GymAccessEligibilityService(sp.GetRequiredService<IUserRepository>(),
@@ -1686,7 +1895,7 @@ public sealed class CreditReservationSqlTests
                 sp.GetRequiredService<IUnitOfWork>(), Tickets.Clock, commands, new TurnstileSettings(),
                 sharedGate ?? new DeviceTestCommandGate(), NullLogger<GatePassageService>.Instance, sp.GetRequiredService<IClassAdmissionService>(),
                 Coordinator(sp, false));
-            return await service.ExecuteManualAsync(Student, direction, ManualOperator, id, default);
+            return await service.ExecuteManualAsync(subject, direction, ManualOperator, id, default);
         }
 
         public async Task Initialize(int startOffsetMinutes = -5, int paidAtOffsetMinutes = 0, string type = "PACK")
@@ -1699,14 +1908,14 @@ public sealed class CreditReservationSqlTests
             await AddContext(Now.AddMinutes(startOffsetMinutes));
         }
 
-        public async Task InitializeAdmission(string type = "PACK")
+        public async Task InitializeAdmission(string type = "PACK", int startOffsetMinutes = -5)
         {
             // Keep discovery/policy tests away from any existing development schedule.
             Tickets.Clock.Value = new(2099, 9, 6, 10, 0, 0, DateTimeKind.Unspecified);
             var settings = Tickets.Provider.GetRequiredService<ClassProcessingSettings>();
             settings.Enabled = true;
             settings.StartDate = Tickets.Clock.Today();
-            await Initialize(-5, -30, type);
+            await Initialize(startOffsetMinutes, -30, type);
         }
 
         public async Task<SqlPassState> SeedExpiredTicketWithQueuedSuccessor(bool previousAttendance)
@@ -1894,7 +2103,25 @@ public sealed class CreditReservationSqlTests
                 return true;
             });
 
-        public async Task<Context> AddContext(DateTime start)
+        public async Task<(int Session, string User, SqlPassState Pass)> AddNextClassAndNewcomer(DateTime start)
+        {
+            var user = await Tickets.AddStudent();
+            ownedStudents.Add(user);
+            var plan = await Tickets.AddPlan(type: "PACK");
+            var pass = await Tickets.SeedPass(user, plan, "Active", Now.Date, Now.Date.AddDays(29),
+                remaining: 1, paidAt: Now.AddMinutes(-30));
+            var session = await AddSession(start);
+            // Let the real admission flow create Pending. Track only this fixture's own pairs.
+            foreach (var sn in sessions)
+                foreach (var id in new[] { Student, user })
+                    dynamicAttendances.Add((sn, id));
+            return (session, user, pass);
+        }
+
+        public async Task AddUnmarkedSession(DateTime start)
+            => dynamicAttendances.Add((await AddSession(start), Student));
+
+        private async Task<int> AddSession(DateTime start)
         {
             using var c = Tickets.Open();
             var session = await c.ExecuteScalarAsync<int>("""
@@ -1906,6 +2133,13 @@ public sealed class CreditReservationSqlTests
                 VALUES (@day,@Marker,@Student,@Marker,@start,@endAt,'Open',0,'Manual',@now);
                 """, new { day = start.Date, Tickets.Marker, Student, start, endAt = start.AddHours(1), now = Now });
             sessions.Add(session);
+            return session;
+        }
+
+        public async Task<Context> AddContext(DateTime start)
+        {
+            var session = await AddSession(start);
+            using var c = Tickets.Open();
             var attendance = await c.ExecuteScalarAsync<int>("""
                 INSERT dbo.sdt_att_record (user_id,cls_scdle_arnge_sn,sdt_att_record_status,
                     sdt_att_record_create_dt,sdt_att_record_upd_date)
@@ -1978,16 +2212,25 @@ public sealed class CreditReservationSqlTests
                     foreach (var owner in ownedStudents)
                         if (await c.ExecuteScalarAsync<string>("SELECT usr_name FROM dbo.users WHERE usr_id=@owner", new { owner }, tx) != Tickets.Marker)
                             throw new InvalidOperationException("Additional test student ownership mismatch.");
-                    foreach (var request in manualRequests)
+                    foreach (var (session, user) in dynamicAttendances)
+                    {
+                        var ids = await c.QueryAsync<int>("""
+                            SELECT sdt_att_record_sn FROM dbo.sdt_att_record
+                            WHERE cls_scdle_arnge_sn=@session AND user_id=@user;
+                            """, new { session, user }, tx);
+                        foreach (var id in ids)
+                            if (!attendances.Contains(id)) attendances.Add(id);
+                    }
+                    foreach (var (request, subject) in manualRequests)
                     {
                         var rows = (await c.QueryAsync<(string User, string Operator, string Kind)>(
                             "SELECT usr_id,operator_id,operation_kind FROM dbo.device_record WHERE request_id=@request", new { request }, tx)).ToArray();
-                        if (rows.Any(row => row.User != Student || row.Operator != ManualOperator || row.Kind != "ManualGate"))
+                        if (rows.Any(row => row.User != subject || row.Operator != ManualOperator || row.Kind != "ManualGate"))
                             throw new InvalidOperationException("Manual gate cleanup ownership mismatch.");
                         await c.ExecuteAsync("""
                             DELETE dbo.device_record WHERE request_id=@request AND usr_id=@Student
                                 AND operator_id=@admin AND operation_kind='ManualGate';
-                            """, new { request, Student, admin = ManualOperator }, tx);
+                            """, new { request, Student = subject, admin = ManualOperator }, tx);
                         if (await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM dbo.device_record WHERE request_id=@request", new { request }, tx) != 0)
                             throw new InvalidOperationException("Manual gate test event remains.");
                     }

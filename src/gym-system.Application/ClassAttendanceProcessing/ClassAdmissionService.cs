@@ -273,7 +273,7 @@ public sealed class ClassAdmissionService(IClassAttendanceRepository attendance,
                 }
                 continue;
             }
-            if (respondedAt < course.StartAt.AddMinutes(-10)) continue;
+            if (respondedAt < course.EntryOpenAt) continue;
             foreach (var hold in await reservations.GetByAttendanceAsync(row.AttendanceSn, ct))
                 if (hold.State == CreditReservationState.Reserved || hold.ReviewFromState == CreditReservationState.Reserved)
                     await reservations.UpdateAsync(hold, hold.Release(clock.Now(), "EXIT_BEFORE_CUTOFF", "截止前成功離場，釋放暫占。"), ct);

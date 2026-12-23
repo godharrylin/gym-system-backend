@@ -25,6 +25,7 @@ public sealed class StudentAttendanceHistoryController(IStudentAttendanceHistory
             row.CheckInEvidenceSource,
             row.CheckInEvidenceSn,
             CheckOutAt = FormatTaipei(row.CheckOutAt),
+            row.ContinuedToNextClass,
             row.TicketId,
             row.TicketName,
             row.ConfirmationState,

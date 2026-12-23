@@ -3,6 +3,7 @@ namespace gym_system.Domain.ClassAttendanceProcessing;
 public sealed record CourseSessionWindow(int SessionSn, string SessionId, DateTime StartAt,
     DateTime EndAt, string InstructorId, bool Cancelled = false)
 {
+    public DateTime EntryOpenAt => StartAt.AddMinutes(-10);
     public DateTime CutoffAt => StartAt.AddMinutes(10);
     public DateTime ReturnUntil => EndAt.AddMinutes(10);
 }
@@ -47,6 +48,9 @@ public static class ClassAdmissionPolicy
 
         var current = courses.SingleOrDefault(c => now >= c.StartAt && now <= c.CutoffAt && now < c.EndAt);
         if (current is not null) return new(true, "CLASS_ENTRY_ALLOWED", current, ClassAdmissionKind.RegularEntry);
+        // A valid return takes precedence until the adjacent handover above.
+        var upcoming = courses.FirstOrDefault(c => now >= c.EntryOpenAt && now < c.StartAt);
+        if (upcoming is not null) return new(true, "CLASS_PREENTRY_ALLOWED", upcoming, ClassAdmissionKind.PreEntry);
         return new(false, "CLASS_WINDOW_CLOSED");
     }
 }

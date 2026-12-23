@@ -13,9 +13,10 @@ public sealed record StudentClassAttendance(int AttendanceSn, string UserId, int
         if (Status is not ("Pending" or "CheckIn" or "CheckOut" or "Cancelled" or "NeedsReview")
             || Eligibility is not (null or "Eligible" or "Ineligible"))
             throw new ArgumentException("Unknown attendance state.");
-        if ((Eligibility == "Eligible" && string.IsNullOrWhiteSpace(PassId)) || PassId?.Length > 50
-            || UpdatedAt < CreatedAt)
-            throw new ArgumentException("Attendance ticket/time snapshot is inconsistent.");
+        if ((Eligibility == "Eligible" && string.IsNullOrWhiteSpace(PassId)) || PassId?.Length > 50)
+            throw new ArgumentException("Attendance ticket identifier is missing or invalid.", nameof(PassId));
+        if (UpdatedAt < CreatedAt)
+            throw new ArgumentException("Attendance update precedes creation.", nameof(UpdatedAt));
         if ((CheckInEvidenceSource is null) != (CheckInEvidenceSn is null)
             || CheckInEvidenceSource is not (null or "Device" or "Manual")
             || CheckInEvidenceSn is <= 0
