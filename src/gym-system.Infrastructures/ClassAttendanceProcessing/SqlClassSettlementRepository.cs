@@ -15,11 +15,30 @@ internal sealed class SqlClassSettlementRepository(ISqlSession sql) : IClassSett
     public Task<ClassWorkItem?> FindConfirmationAsync(int sessionSn, string userId, CancellationToken ct)
         => sql.Connection.QuerySingleOrDefaultAsync<ClassWorkItem>(Command("""
             SELECT i.item_sn AS ItemSn,i.job_sn AS JobSn,i.user_id AS UserId,i.attendance_sn AS AttendanceSn,
-                i.processing_state AS State,i.processing_attempts AS Attempts
+                i.processing_state AS State,i.processing_attempts AS Attempts,i.blocked_by_item_sn AS BlockedByItemSn,
+                i.result_code AS ResultCode
             FROM dbo.class_processing_item i WITH (UPDLOCK,HOLDLOCK)
             INNER JOIN dbo.class_processing_job j ON j.job_sn=i.job_sn
             WHERE j.cls_scdle_arnge_sn=@sessionSn AND j.phase='A' AND i.user_id=@userId;
             """, new { sessionSn, userId }, ct));
+
+    public Task<bool> HasUnlinkedSettlementHistoryAsync(string userId, CancellationToken ct)
+        => sql.Connection.ExecuteScalarAsync<bool>(Command("""
+            SELECT CAST(CASE WHEN EXISTS (
+                SELECT 1
+                FROM dbo.sdt_ticket_pass p
+                JOIN dbo.sdt_ticket_credit_reservation r WITH (UPDLOCK,HOLDLOCK) ON r.pass_sn=p.pass_sn
+                WHERE p.owner_id=@userId AND NOT EXISTS (
+                    SELECT 1 FROM dbo.sdt_att_record a WHERE a.sdt_att_record_sn=r.attendance_sn AND a.user_id=@userId)
+            ) OR EXISTS (
+                SELECT 1
+                FROM dbo.sdt_ticket_pass p
+                JOIN dbo.sdt_ticket_usage_log u WITH (UPDLOCK,HOLDLOCK) ON u.pass_id=p.pass_id
+                WHERE p.owner_id=@userId AND (u.attendance_sn IS NOT NULL OR u.usage_action IS NOT NULL)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM dbo.sdt_att_record a WHERE a.sdt_att_record_sn=u.attendance_sn AND a.user_id=@userId)
+            ) THEN 1 ELSE 0 END AS bit);
+            """, new { userId }, ct));
 
     public async Task<IReadOnlyList<ClassTicketUsage>> GetUsageAsync(int attendanceSn, CancellationToken ct)
         => (await sql.Connection.QueryAsync<ClassTicketUsage>(Command("""

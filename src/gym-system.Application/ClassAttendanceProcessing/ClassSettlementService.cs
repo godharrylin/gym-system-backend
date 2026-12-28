@@ -9,6 +9,8 @@ public sealed class ClassSettlementService(IClassAttendanceRepository attendance
     ICreditReservationRepository reservations, IClassSettlementRepository settlement,
     ITicketPassRepository passes, IClock clock)
 {
+    internal const string NoConfirmedAttendance = "NO_CONFIRMED_ATTENDANCE";
+
     public async Task<AttendanceConfirmationResult> SettleAsync(CourseSessionWindow course,
         ClassWorkItem item, CancellationToken ct, string source = "Auto_Settlement", string operatorId = "SYSTEM",
         bool verifyOnly = false, ClassWorkJob? job = null)
@@ -26,10 +28,15 @@ public sealed class ClassSettlementService(IClassAttendanceRepository attendance
         var row = rows.SingleOrDefault(x => x.SessionSn == course.SessionSn);
         if (now.Date != course.StartAt.Date)
             return await Review(row, "CROSS_DAY_SETTLEMENT_REVIEW", "跨日未完成結算，保留原資料交人工確認，不自動補扣。", now, ct);
+        var confirmation = await settlement.FindConfirmationAsync(course.SessionSn, item.UserId, ct);
+        if (!verifyOnly && !course.Cancelled && row is null && item.AttendanceSn is null
+            && confirmation is { State: "Skipped", ResultCode: "NOT_PRESENT_AT_CUTOFF", AttendanceSn: null }
+            && !await settlement.HasUnlinkedSettlementHistoryAsync(item.UserId, ct))
+            return NoAttendance();
+
         var dependency = await attendance.GetPriorUnsettledAsync(item.UserId, course.StartAt, ct);
         if (dependency is not null)
             return new("Blocked", row?.AttendanceSn, "PREVIOUS_SETTLEMENT_PENDING", "上一堂結算尚未完成，依原順序暫停此學生。", dependency);
-        var confirmation = await settlement.FindConfirmationAsync(course.SessionSn, item.UserId, ct);
         if (confirmation is null)
             return await Review(row, "ATTENDANCE_CONFIRMATION_MISSING", "找不到原出席確認工作，不推測出席。", now, ct);
         if (confirmation.State is not ("Completed" or "Skipped"))
@@ -38,7 +45,7 @@ public sealed class ClassSettlementService(IClassAttendanceRepository attendance
                 confirmation.State == "NeedsReview" ? null : confirmation.ItemSn);
         if (row is null)
             return confirmation.State == "Skipped"
-                ? new("Skipped", null, "NO_CONFIRMED_ATTENDANCE", "原截止未出席，不扣堂。")
+                ? NoAttendance()
                 : new("NeedsReview", null, "CONFIRMED_ATTENDANCE_MISSING", "已完成出席工作但找不到出席資料。");
 
         // Validate the entire history even when the initial debit is unique.
@@ -117,6 +124,9 @@ public sealed class ClassSettlementService(IClassAttendanceRepository attendance
         }
         return previous != null;
     }
+
+    private static AttendanceConfirmationResult NoAttendance()
+        => new("Skipped", null, NoConfirmedAttendance, "原截止未出席，不扣堂。");
 
     private async Task<AttendanceConfirmationResult> Review(StudentClassAttendance? row,
         string code, string message, DateTime now, CancellationToken ct)

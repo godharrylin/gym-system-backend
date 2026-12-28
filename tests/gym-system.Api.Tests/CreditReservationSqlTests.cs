@@ -10,6 +10,7 @@ using gym_system.Domain.Entities.Devices;
 using gym_system.Domain.Repositories;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -366,6 +367,132 @@ public sealed class CreditReservationSqlTests
         Assert.Equal(0, await f.UsageCount());
         Assert.Equal(1, (await f.Tickets.Pass(f.Pass.Sn)).Remaining);
         Assert.True(Assert.Single(await f.Holds()).HoldsCredit);
+        var retryEvents = f.ProcessingLogs.Events.Where(e => e.Fields.GetValueOrDefault("EventType") as string ==
+            "ClassWorkRetryScheduled").ToArray();
+        // Each committed retry must match the exception from the same attempt.
+        Assert.Equal(2, retryEvents.Length);
+        Assert.All(retryEvents, retry => Assert.Contains(f.ProcessingLogs.Events,
+            e => e.Error is TimeoutException && Equals(e.Fields.GetValueOrDefault("AttemptId"), retry.Fields["AttemptId"])));
+        Assert.Contains(f.ProcessingLogs.Events, e => e.Fields.GetValueOrDefault("CurrentState") as string == "NeedsReview");
+    }
+
+    [SqlServerFact]
+    public async Task ConfirmationCommitFailureRollsBackAndLogsRecoveryOnRetry()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        await f.AddGateEvent(1, f.Now);
+        f.Tickets.Clock.Value = f.Now.AddMinutes(6);
+        await f.RunCoordinator(failConfirmationCommit: true);
+        var context = f.Contexts[0];
+        var row = await f.Tickets.Transaction(sp => sp.GetRequiredService<IClassAttendanceRepository>()
+            .FindAttendanceAsync(context.Attendance, default));
+        Assert.Equal("Pending", row!.Status);
+        Assert.Empty(await f.Holds());
+        var failed = Assert.Single(f.ProcessingLogs.Events, e => e.Error is TimeoutException);
+        Assert.Equal("A", failed.Fields["Phase"]);
+        Assert.Equal(context.Item, failed.Fields["ItemSn"]);
+        var retry = Assert.Single(f.ProcessingLogs.Events, e =>
+            Equals(e.Fields.GetValueOrDefault("EventType"), "ClassWorkRetryScheduled"));
+        Assert.Equal(failed.Fields["AttemptId"], retry.Fields["AttemptId"]);
+        Assert.DoesNotContain(f.ProcessingLogs.Events, e => Equals(e.Fields.GetValueOrDefault("CurrentState"), "Completed"));
+        f.Tickets.Clock.Value = f.Now.AddSeconds(15);
+        await f.RunCoordinator();
+        var recovered = Assert.Single(f.ProcessingLogs.Events, e =>
+            Equals(e.Fields.GetValueOrDefault("EventType"), "ClassWorkRecovered"));
+        Assert.Equal(2, recovered.Fields["Attempt"]);
+        Assert.Equal("Completed", recovered.Fields["CurrentState"]);
+        Assert.Equal(CreditReservationState.Fixed, Assert.Single(await f.Holds()).State);
+        Assert.Equal(0, await f.UsageCount());
+    }
+
+    [SqlServerFact]
+    public async Task NoShowSettlementSkipsOnceWhileEarlierDebitStillNeedsReview()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        var end = f.Now.AddMinutes(55);
+        var missed = await f.AddUnmarkedSession(end.AddMinutes(5));
+        var next = await f.AddUnmarkedSession(end.AddMinutes(70));
+        await f.FixAttendance();
+        foreach (var seconds in new[] { 0, 15, 30 })
+        {
+            f.Tickets.Clock.Value = end.AddSeconds(seconds);
+            await f.RunCoordinator(failAfterDebit: true);
+        }
+        await f.AddGateEvent(2, end.AddMinutes(6));
+        f.Tickets.Clock.Value = end.AddMinutes(16);
+        await f.RunCoordinator();
+
+        using var c = f.Tickets.Open();
+        const string read = """
+            SELECT i.item_sn AS Item, i.processing_state AS State, i.result_code AS Code, i.processing_attempts AS Attempts
+            FROM dbo.class_processing_item i JOIN dbo.class_processing_job j ON j.job_sn=i.job_sn
+            WHERE j.cls_scdle_arnge_sn=@session AND j.phase=@phase AND i.user_id=@Student;
+            """;
+        Task<(long Item, string State, string Code, int Attempts)> Read(string phase)
+            => c.QuerySingleAsync<(long, string, string, int)>(read, new { session = missed, phase, f.Student });
+        var confirmation = await Read("A");
+        Assert.Equal(("Skipped", "NOT_PRESENT_AT_CUTOFF"), (confirmation.State, confirmation.Code));
+        // The worker creates B candidates when the job starts. Seed a pending item to exercise
+        // the race with an existing work item before the background worker takes its lease.
+        Assert.Equal(1, await c.ExecuteAsync("""
+            INSERT dbo.class_processing_item (job_sn,user_id,processing_state,created_at,updated_at)
+            SELECT job_sn,@Student,'Pending',created_at,updated_at
+            FROM dbo.class_processing_job WHERE cls_scdle_arnge_sn=@missed AND phase='B';
+            """, new { missed, f.Student }));
+        var pending = await Read("B");
+        Assert.Equal("Pending", pending.State);
+        f.Tickets.Clock.Value = end.AddMinutes(65);
+        var personal = f.SettleForEntry(pending.Item);
+        await Task.WhenAll(personal, f.RunCoordinator());
+        Assert.True(await personal);
+        Assert.True(await f.SettleForEntry(pending.Item));
+        var skipped = await Read("B");
+        Assert.Equal(("Skipped", "NO_CONFIRMED_ATTENDANCE", 1), (skipped.State, skipped.Code, skipped.Attempts));
+        Assert.Equal(("NeedsReview", 3), await f.SettlementAttempts());
+        Assert.Equal(0, await f.UsageCount());
+        Assert.Equal(1, (await f.Tickets.Pass(f.Pass.Sn)).Remaining);
+        f.Tickets.Clock.Value = end.AddMinutes(70);
+        var gate = await f.ExecuteGate();
+        Assert.Equal("Denied", gate.Outcome);
+        Assert.Equal("PREVIOUS_SETTLEMENT_REVIEW", gate.Code);
+        Assert.Equal(0, await c.ExecuteScalarAsync<int>("""
+            SELECT COUNT(*) FROM dbo.sdt_att_record WHERE user_id=@Student AND cls_scdle_arnge_sn IN (@missed,@next);
+            """, new { f.Student, missed, next }));
+    }
+
+    [SqlServerFact]
+    public async Task RepeatedDependencyIsLoggedOnceAndCrossDayReviewRetainsItsItemNumber()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission();
+        var end = f.Now.AddMinutes(55);
+        var next = await f.AddContext(end.AddMinutes(5));
+        await f.FixAttendance();
+        foreach (var seconds in new[] { 0, 15, 30 })
+        {
+            f.Tickets.Clock.Value = end.AddSeconds(seconds);
+            await f.RunCoordinator(failAfterDebit: true);
+        }
+        f.Tickets.Clock.Value = end.AddMinutes(16);
+        await f.RunCoordinator();
+        f.Tickets.Clock.Value = f.Now.AddSeconds(15);
+        await f.RunCoordinator();
+        var blocked = Assert.Single(f.ProcessingLogs.Events, e =>
+            Equals(e.Fields.GetValueOrDefault("ItemSn"), next.Item)
+            && Equals(e.Fields.GetValueOrDefault("EventType"), "ClassWorkBlocked"));
+        Assert.Equal("A", blocked.Fields["Phase"]);
+        var prior = Assert.IsType<long>(blocked.Fields["BlockedByItemSn"]);
+
+        f.Tickets.Clock.Value = end.Date.AddDays(1).AddMinutes(1);
+        await f.RunCoordinator();
+        var review = Assert.Single(f.ProcessingLogs.Events, e =>
+            Equals(e.Fields.GetValueOrDefault("ItemSn"), next.Item)
+            && Equals(e.Fields.GetValueOrDefault("ResultCode"), "CROSS_DAY_WORK_REVIEW"));
+        Assert.Equal(prior, review.Fields["PreviousBlockedByItemSn"]);
+        Assert.Equal("NeedsReview", review.Fields["CurrentState"]);
+        Assert.Equal(0, await f.UsageCount());
     }
 
     [SqlServerFact]
@@ -1163,6 +1290,19 @@ public sealed class CreditReservationSqlTests
         Assert.Equal(next.Id, row!.PassId);
     }
 
+    private sealed class FailConfirmationCommit(IUnitOfWork inner) : IUnitOfWork
+    {
+        private int commits;
+        public Task BeginAsync(CancellationToken ct) => inner.BeginAsync(ct);
+        public Task RollbackAsync(CancellationToken ct) => inner.RollbackAsync(ct);
+        public Task CommitAsync(CancellationToken ct)
+        {
+            // Discovery, lease and attempt have committed. Fail the confirmation transaction.
+            if (++commits == 4) throw new TimeoutException("Test-only A commit failure.");
+            return inner.CommitAsync(ct);
+        }
+    }
+
     private sealed class LostCommitResponse(IUnitOfWork inner) : IUnitOfWork
     {
         public Task BeginAsync(CancellationToken ct) => inner.BeginAsync(ct);
@@ -1183,6 +1323,8 @@ public sealed class CreditReservationSqlTests
     {
         public Task<ClassWorkItem?> FindConfirmationAsync(int sessionSn, string userId, CancellationToken ct)
             => inner.FindConfirmationAsync(sessionSn, userId, ct);
+        public Task<bool> HasUnlinkedSettlementHistoryAsync(string userId, CancellationToken ct)
+            => inner.HasUnlinkedSettlementHistoryAsync(userId, ct);
         public Task<IReadOnlyList<ClassTicketUsage>> GetUsageAsync(int attendanceSn, CancellationToken ct)
             => inner.GetUsageAsync(attendanceSn, ct);
         public async Task<int> DebitAsync(AdmissionTicket ticket, int attendanceSn, DateTime businessAt,
@@ -1853,9 +1995,23 @@ public sealed class CreditReservationSqlTests
             new { f.Student, f.Tickets.Marker }));
     }
 
+    private sealed class ProcessingLogger : ILogger<ClassProcessingCoordinator>
+    {
+        public List<(Exception? Error, Dictionary<string, object?> Fields)> Events { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel level) => true;
+        public void Log<TState>(LogLevel level, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (state is IEnumerable<KeyValuePair<string, object?>> fields)
+                lock (Events) Events.Add((exception, fields.ToDictionary()));
+        }
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         public TicketSqlFixture Tickets { get; } = new();
+        public ProcessingLogger ProcessingLogs { get; } = new();
         public DateTime Now => Tickets.Clock.Now();
         public string Student { get; private set; } = "";
         public SqlPassState Pass { get; private set; } = null!;
@@ -2039,21 +2195,33 @@ public sealed class CreditReservationSqlTests
             return await Coordinator(scope.ServiceProvider, false, loseResponse).TrySettlePendingAsync(id, Student, default);
         }
 
-        public async Task<int> RunCoordinator(bool failAfterDebit = false)
+        public async Task<bool> SettleForEntry(long id)
         {
             using var scope = Tickets.Provider.CreateScope();
-            return await Coordinator(scope.ServiceProvider, failAfterDebit).RunOnceAsync(default);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            return await Coordinator(scope.ServiceProvider, false).SettleForEntryAsync(id, Student, timeout.Token);
         }
 
-        private ClassProcessingCoordinator Coordinator(IServiceProvider sp, bool failAfterDebit, bool loseResponse = false)
+        public async Task<int> RunCoordinator(bool failAfterDebit = false, bool failConfirmationCommit = false)
+        {
+            using var scope = Tickets.Provider.CreateScope();
+            return await Coordinator(scope.ServiceProvider, failAfterDebit,
+                failConfirmationCommit: failConfirmationCommit).RunOnceAsync(default);
+        }
+
+        private ClassProcessingCoordinator Coordinator(IServiceProvider sp, bool failAfterDebit, bool loseResponse = false,
+            bool failConfirmationCommit = false)
             => new ClassProcessingCoordinator(sp.GetRequiredService<IClassAttendanceRepository>(),
                 sp.GetRequiredService<IClassProcessingRepository>(), sp.GetRequiredService<AttendanceConfirmationService>(),
                 failAfterDebit ? new ClassSettlementService(sp.GetRequiredService<IClassAttendanceRepository>(),
                     sp.GetRequiredService<ICreditReservationRepository>(), new FailAfterDebit(sp.GetRequiredService<IClassSettlementRepository>()),
                     sp.GetRequiredService<ITicketPassRepository>(), Tickets.Clock) : sp.GetRequiredService<ClassSettlementService>(),
-                loseResponse ? new LostCommitResponse(sp.GetRequiredService<IUnitOfWork>()) : sp.GetRequiredService<IUnitOfWork>(),
+                loseResponse ? new LostCommitResponse(sp.GetRequiredService<IUnitOfWork>())
+                    : failConfirmationCommit ? new FailConfirmationCommit(sp.GetRequiredService<IUnitOfWork>())
+                    : sp.GetRequiredService<IUnitOfWork>(),
                 Tickets.Clock, sp.GetRequiredService<ClassProcessingSettings>(),
-                failAfterDebit ? new TimeoutPolicy() : sp.GetRequiredService<IClassProcessingErrorPolicy>(), NullLogger<ClassProcessingCoordinator>.Instance);
+                failAfterDebit || failConfirmationCommit ? new TimeoutPolicy()
+                    : sp.GetRequiredService<IClassProcessingErrorPolicy>(), ProcessingLogs);
 
         public Task<IReadOnlyList<CreditReservation>> Holds()
             => Tickets.Transaction(sp => sp.GetRequiredService<ICreditReservationRepository>()
@@ -2118,8 +2286,12 @@ public sealed class CreditReservationSqlTests
             return (session, user, pass);
         }
 
-        public async Task AddUnmarkedSession(DateTime start)
-            => dynamicAttendances.Add((await AddSession(start), Student));
+        public async Task<int> AddUnmarkedSession(DateTime start)
+        {
+            var session = await AddSession(start);
+            dynamicAttendances.Add((session, Student));
+            return session;
+        }
 
         private async Task<int> AddSession(DateTime start)
         {

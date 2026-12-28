@@ -54,7 +54,8 @@ public sealed record ClassGateEvent(Guid? RequestId, int Direction, string? Iden
     int? AttendanceSn = null, string? AdmissionKind = null,
     string EvidenceSource = "Device", long? EvidenceSn = null);
 
-public sealed record ClassWorkItem(long ItemSn, long JobSn, string UserId, int? AttendanceSn, string State, int Attempts);
+public sealed record ClassWorkItem(long ItemSn, long JobSn, string UserId, int? AttendanceSn, string State, int Attempts,
+    long? BlockedByItemSn = null, string? ResultCode = null);
 public sealed record ClassWorkJob(long JobSn, int SessionSn, string Phase, string State,
     DateTime StartAt, DateTime EndAt, DateTime ScheduledAt, Guid? LeaseToken, DateTime? LeaseExpiresAt)
 {

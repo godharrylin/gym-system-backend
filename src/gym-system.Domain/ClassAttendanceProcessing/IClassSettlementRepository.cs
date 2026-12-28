@@ -11,6 +11,7 @@ public sealed class DuplicateClassDebitException(Exception inner)
 public interface IClassSettlementRepository
 {
     Task<ClassWorkItem?> FindConfirmationAsync(int sessionSn, string userId, CancellationToken ct);
+    Task<bool> HasUnlinkedSettlementHistoryAsync(string userId, CancellationToken ct);
     Task<IReadOnlyList<ClassTicketUsage>> GetUsageAsync(int attendanceSn, CancellationToken ct);
     Task<int> DebitAsync(AdmissionTicket original, int attendanceSn, DateTime businessAt,
         DateTime recordedAt, string source, string operatorId, CancellationToken ct);

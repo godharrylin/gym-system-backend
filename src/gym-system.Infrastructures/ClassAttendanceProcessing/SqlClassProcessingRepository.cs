@@ -133,7 +133,7 @@ internal sealed class SqlClassProcessingRepository(ISqlSession sql) : IClassProc
                 """, new { jobSn, user, now }, ct));
         return (await sql.Connection.QueryAsync<ClassWorkItem>(Command("""
             SELECT item_sn AS ItemSn,job_sn AS JobSn,user_id AS UserId,attendance_sn AS AttendanceSn,processing_state AS State,
-                processing_attempts AS Attempts
+                processing_attempts AS Attempts,blocked_by_item_sn AS BlockedByItemSn,result_code AS ResultCode
             FROM dbo.class_processing_item WITH (UPDLOCK,HOLDLOCK) WHERE job_sn=@jobSn ORDER BY user_id,item_sn;
             """, new { jobSn }, ct))).AsList();
     }
@@ -148,7 +148,8 @@ internal sealed class SqlClassProcessingRepository(ISqlSession sql) : IClassProc
         if (job.Phase != "B") return null;
         var item = await sql.Connection.QuerySingleOrDefaultAsync<ClassWorkItem>(Command("""
             SELECT item_sn AS ItemSn,job_sn AS JobSn,user_id AS UserId,attendance_sn AS AttendanceSn,
-                processing_state AS State,processing_attempts AS Attempts
+                processing_state AS State,processing_attempts AS Attempts,blocked_by_item_sn AS BlockedByItemSn,
+                result_code AS ResultCode
             FROM dbo.class_processing_item WITH (UPDLOCK,HOLDLOCK)
             WHERE item_sn=@itemSn AND job_sn=@jobSn AND user_id=@userId;
             """, new { itemSn, jobSn, userId }, ct));
@@ -162,7 +163,8 @@ internal sealed class SqlClassProcessingRepository(ISqlSession sql) : IClassProc
                 processing_attempts=processing_attempts+1,first_started_at=COALESCE(first_started_at,@now),
                 last_started_at=@now,updated_at=@now,next_attempt_at=NULL,blocked_by_item_sn=NULL
             OUTPUT inserted.item_sn AS ItemSn,inserted.job_sn AS JobSn,inserted.user_id AS UserId,
-                inserted.attendance_sn AS AttendanceSn,inserted.processing_state AS State,inserted.processing_attempts AS Attempts
+                inserted.attendance_sn AS AttendanceSn,inserted.processing_state AS State,inserted.processing_attempts AS Attempts,
+                inserted.blocked_by_item_sn AS BlockedByItemSn,inserted.result_code AS ResultCode
             WHERE item_sn=@ItemSn AND job_sn=@JobSn AND user_id=@UserId
                 AND processing_state=@State AND processing_attempts=@Attempts
                 AND processing_state NOT IN ('Completed','Skipped','NeedsReview')

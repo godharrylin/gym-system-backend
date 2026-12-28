@@ -33,8 +33,10 @@ using gym_system.Application.TicketsUseCase.Queries;
 using gym_system.Infrastructures;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
+using gym_system.Api.Logging;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Logging.AddBackendLogging(builder.Environment, builder.Configuration);
 
 // Add services to the container.
 
