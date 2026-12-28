@@ -167,6 +167,8 @@ namespace gym_system.Application.OrdersUseCase.Services
                     orderId: unpaidOrder.OrderId,
                     orderItemId: unpaidOrder.OrderItemId,
                     plan: plan,
+                    paymentState: PaymentState.Paid,
+                    issuedAt: paidAt,
                     renewedFromPassSn: renewalSourcePassSn,
                     paidAt: paidAt))
                 .ToList();

@@ -750,7 +750,7 @@ namespace gym_system.Infrastructures
                         sql,
                         new
                         {
-                            CreateAt = pass.PaidAt ?? DateTime.Now,
+                            CreateAt = pass.IssuedAt,
                             OrderItemSn = orderItemSn,
                             OrderSn = orderSn,
                             pass.OwnerId,

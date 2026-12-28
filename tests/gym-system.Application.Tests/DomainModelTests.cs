@@ -8,6 +8,8 @@ namespace gym_system.Application.Tests;
 
 public sealed class DomainModelTests
 {
+    private static readonly DateTime PurchaseTime = new(2026, 8, 15, 9, 0, 0);
+
     [Fact]
     public void UserRegister_ShouldExposePlainPasswordAndActiveState()
     {
@@ -94,7 +96,10 @@ public sealed class DomainModelTests
             ownerId: "U0000000001",
             orderId: "ORD-1",
             orderItemId: "ITEM-1",
-            plan: plan);
+            plan: plan,
+            paymentState: PaymentState.Paid,
+            issuedAt: PurchaseTime,
+            paidAt: PurchaseTime);
         pass.Activate(new DateOnly(2026, 8, 15));
 
         var snapshot = pass.ToSnapshot(new DateTime(2026, 8, 15, 14, 0, 0));
@@ -113,7 +118,8 @@ public sealed class DomainModelTests
             DefaultExpireDays = 30,
             IsActive = true
         };
-        var pass = TicketPass.IssueQueued("PASS-1", "U1", "O1", "I1", plan);
+        var pass = TicketPass.IssueQueued("PASS-1", "U1", "O1", "I1", plan,
+            PaymentState.Paid, issuedAt: PurchaseTime, paidAt: PurchaseTime);
 
         pass.Activate(new DateOnly(2026, 8, 15));
 
@@ -134,7 +140,8 @@ public sealed class DomainModelTests
             DefaultExpireDays = null,
             IsActive = true
         };
-        var pass = TicketPass.IssueQueued("PASS-1", "U1", "O1", "I1", plan);
+        var pass = TicketPass.IssueQueued("PASS-1", "U1", "O1", "I1", plan,
+            PaymentState.Paid, issuedAt: PurchaseTime, paidAt: PurchaseTime);
 
         pass.Activate(new DateOnly(2026, 8, 15));
 
@@ -157,7 +164,8 @@ public sealed class DomainModelTests
             DefaultExpireDays = null,
             IsActive = true
         };
-        var pass = TicketPass.IssueQueued("PASS-1", "U1", "O1", "I1", plan);
+        var pass = TicketPass.IssueQueued("PASS-1", "U1", "O1", "I1", plan,
+            PaymentState.Paid, issuedAt: PurchaseTime, paidAt: PurchaseTime);
         pass.Activate(new DateOnly(2026, 8, 15));
 
         pass.YieldSingleToQueue();
@@ -190,6 +198,8 @@ public sealed class DomainModelTests
             "O1",
             "I1",
             plan,
+            paymentState: PaymentState.Paid,
+            issuedAt: new DateTime(2026, 9, 1),
             renewedFromPassSn: 15,
             paidAt: new DateTime(2026, 9, 1));
         var cancelledAt = new DateTime(2026, 9, 2, 12, 30, 0);
@@ -216,7 +226,8 @@ public sealed class DomainModelTests
             DefaultExpireDays = null,
             IsActive = true
         };
-        var pass = TicketPass.IssueQueued("PASS-1", "U1", "O1", "I1", plan);
+        var pass = TicketPass.IssueQueued("PASS-1", "U1", "O1", "I1", plan,
+            PaymentState.Paid, issuedAt: PurchaseTime, paidAt: PurchaseTime);
         pass.Activate(new DateOnly(2026, 9, 3));
         var usedAt = new DateTime(2026, 9, 3, 19, 30, 0);
 

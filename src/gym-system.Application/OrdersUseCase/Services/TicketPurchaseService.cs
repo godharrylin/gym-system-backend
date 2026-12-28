@@ -212,6 +212,8 @@ namespace gym_system.Application.OrdersUseCase.Services
                         orderId: orderClientId,
                         orderItemId: item.Id,
                         plan: plan,
+                        paymentState: request.PaymentStatus,
+                        issuedAt: buyAt,
                         renewedFromPassSn: renewalSourcePassSn,
                         paidAt: buyAt));
                 }

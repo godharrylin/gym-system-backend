@@ -15,6 +15,7 @@ namespace gym_system.Domain.Entities.Tickets
             DateOnly? validEndDate,
             TicketValidStatus validStatus,
             PaymentState paymentState,
+            DateTime issuedAt,
             int creditsTotal,
             int creditsRemaining,
             int? renewedFromPassSn,
@@ -31,6 +32,7 @@ namespace gym_system.Domain.Entities.Tickets
             ValidEndDate = validEndDate;
             ValidStatus = validStatus;
             PaymentState = paymentState;
+            IssuedAt = issuedAt;
             CreditsTotal = creditsTotal;
             CreditsRemaining = creditsRemaining;
             RenewedFromPassSn = renewedFromPassSn;
@@ -53,6 +55,7 @@ namespace gym_system.Domain.Entities.Tickets
         public int? RenewedFromPassSn { get; }
         public DateTime? EndedAt { get; private set; }
         public TicketEndReason? EndReason { get; private set; }
+        public DateTime IssuedAt { get; }
         public DateTime? PaidAt { get; }
 
         public static TicketPass IssueQueued(
@@ -61,9 +64,26 @@ namespace gym_system.Domain.Entities.Tickets
             string orderId,
             string orderItemId,
             TicketPlanKind plan,
+            PaymentState paymentState,
+            DateTime issuedAt,
             int? renewedFromPassSn = null,
             DateTime? paidAt = null)
         {
+            if (!Enum.IsDefined(paymentState))
+            {
+                throw new ArgumentOutOfRangeException(nameof(paymentState));
+            }
+
+            if (paymentState == PaymentState.Paid && paidAt is null)
+            {
+                throw new InvalidOperationException("已付款票券必須提供付款時間");
+            }
+
+            if (paymentState == PaymentState.UnPaid && paidAt is not null)
+            {
+                throw new InvalidOperationException("未付款票券不可提供付款時間");
+            }
+
             var credits = plan.Type == TicketPlanType.Pack
                 ? plan.DefaultCredit ?? throw new InvalidOperationException("堂票方案缺少預設堂數")
                 : 0;
@@ -77,7 +97,8 @@ namespace gym_system.Domain.Entities.Tickets
                 validStartDate: null,
                 validEndDate: null,
                 validStatus: TicketValidStatus.UnActive,
-                paymentState: PaymentState.Paid,
+                paymentState: paymentState,
+                issuedAt: issuedAt,
                 creditsTotal: credits,
                 creditsRemaining: credits,
                 renewedFromPassSn: renewedFromPassSn,
@@ -225,6 +246,7 @@ namespace gym_system.Domain.Entities.Tickets
             DateOnly? validEndDate,
             TicketValidStatus validStatus,
             PaymentState paymentState,
+            DateTime issuedAt,
             int creditsTotal,
             int creditsRemaining,
             int? renewedFromPassSn = null,
@@ -242,6 +264,7 @@ namespace gym_system.Domain.Entities.Tickets
                 validEndDate,
                 validStatus,
                 paymentState,
+                issuedAt,
                 creditsTotal,
                 creditsRemaining,
                 renewedFromPassSn,

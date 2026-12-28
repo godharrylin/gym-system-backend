@@ -216,7 +216,8 @@ public sealed class TicketPurchasabilitySqlTests
         {
             var plan = (await sp.GetRequiredService<ITicketPlanRepository>().GetActiveByIdAsync(code, default))!;
             var pass = gym_system.Domain.Entities.Tickets.TicketPass.IssueQueued(
-                "duplicate", user, "order", "item", plan, source.Sn, f.Clock.Now());
+                "duplicate", user, "order", "item", plan, PaymentState.Paid,
+                issuedAt: f.Clock.Now(), renewedFromPassSn: source.Sn, paidAt: f.Clock.Now());
             return await sp.GetRequiredService<ITicketPassRepository>().AddRangeAsync([pass], new()
             {
                 OrderSn = child.OrderSn, OrderId = "order",

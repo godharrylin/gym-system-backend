@@ -177,11 +177,13 @@ public sealed class InMemoryTicketPassReconcileTests
 
     private static TicketPass Queue(string id, string code = "MONTHLY", string? family = null,
         int? source = null, DateTime? paidAt = null) => TicketPass.IssueQueued(
-            id, "U1", "ORDER", "ITEM", Plan(code, family), source, paidAt ?? Now);
+            id, "U1", "ORDER", "ITEM", Plan(code, family), PaymentState.Paid,
+            issuedAt: paidAt ?? Now, renewedFromPassSn: source, paidAt: paidAt ?? Now);
 
     private static TicketPass Source(string id, TicketValidStatus status, DateOnly end) =>
         TicketPass.Rehydrate(id, "U1", "ORDER", "ITEM", Plan("MONTHLY"),
-            end.AddDays(-29), end, status, PaymentState.Paid, 0, 0,
+            end.AddDays(-29), end, status, PaymentState.Paid,
+            issuedAt: end.AddDays(-29).ToDateTime(TimeOnly.MinValue), creditsTotal: 0, creditsRemaining: 0,
             endedAt: status == TicketValidStatus.Active ? null : end.ToDateTime(TimeOnly.MinValue),
             endReason: status == TicketValidStatus.Active ? null
                 : status == TicketValidStatus.Depleted ? TicketEndReason.Depleted : TicketEndReason.Expire,
