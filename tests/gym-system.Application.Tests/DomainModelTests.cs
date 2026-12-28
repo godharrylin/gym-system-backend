@@ -240,7 +240,7 @@ public sealed class DomainModelTests
     }
 
     [Fact]
-    public void RenewalSchedule_ShouldStartDayAfterSourceEnd_WhenPaidEarly()
+    public void RenewalSchedule_03_03_ShouldStartDayAfterExpiry_WhenOrderedEarly()
     {
         var result = TicketActivationSchedule.GetRenewalStartDate(
             new DateOnly(2026, 9, 30),
@@ -250,7 +250,7 @@ public sealed class DomainModelTests
     }
 
     [Fact]
-    public void RenewalSchedule_ShouldStartOnPaidDate_WhenPaidInGracePeriod()
+    public void RenewalSchedule_03_04_ShouldStartOnOrderDate_WhenOrderedInGracePeriod()
     {
         var result = TicketActivationSchedule.GetRenewalStartDate(
             new DateOnly(2026, 9, 1),

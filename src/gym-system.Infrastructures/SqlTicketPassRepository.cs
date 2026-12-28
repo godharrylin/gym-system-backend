@@ -79,10 +79,15 @@ namespace gym_system.Infrastructures
                 FROM dbo.sdt_ticket_pass AS p{{lockHint}}
                 INNER JOIN dbo.order_items AS i
                     ON i.order_items_sn = p.order_items_sn
+                    AND i.orders_sn = p.orders_sn
+                INNER JOIN dbo.orders AS o
+                    ON o.orders_sn = p.orders_sn
                 INNER JOIN dbo.ticket_plan_kind AS k
                     ON k.ticket_plan_kind_code = p.ticket_plan_kind_code
                 WHERE p.owner_id = @ownerId
-                  AND i.order_items_payment_state = 'Paid'
+                  AND o.orders_overall_payment_state IN ('Paid', 'UnPaid')
+                  AND i.order_items_payment_state IN ('Paid', 'UnPaid')
+                  AND o.orders_overall_payment_state = i.order_items_payment_state
                   AND p.valid_status IN ('Active', 'Expire', 'Depleted')
                   AND p.valid_sdate IS NOT NULL
                   AND k.ticket_plan_family_code = @familyCode
@@ -131,12 +136,16 @@ namespace gym_system.Infrastructures
                     FROM dbo.sdt_ticket_pass AS p
                     INNER JOIN dbo.order_items AS i
                         ON i.order_items_sn = p.order_items_sn
+                        AND i.orders_sn = p.orders_sn
+                    INNER JOIN dbo.orders AS o
+                        ON o.orders_sn = p.orders_sn
                     INNER JOIN dbo.ticket_plan_kind AS k
                         ON k.ticket_plan_kind_code = p.ticket_plan_kind_code
                     WHERE p.owner_id = @ownerId
                       AND p.valid_status = 'UnActive'
-                      AND i.order_items_payment_state = 'Paid'
-                      AND i.order_items_paid_at IS NOT NULL
+                      AND o.orders_overall_payment_state IN ('Paid', 'UnPaid')
+                      AND i.order_items_payment_state IN ('Paid', 'UnPaid')
+                      AND o.orders_overall_payment_state = i.order_items_payment_state
                       AND p.ticket_plan_kind_code <> 'SINGLE'
                 ) THEN 1 ELSE 0 END AS bit);
                 """;
@@ -302,11 +311,16 @@ namespace gym_system.Infrastructures
                 FROM dbo.sdt_ticket_pass AS p
                 INNER JOIN dbo.order_items AS i
                     ON i.order_items_sn = p.order_items_sn
+                    AND i.orders_sn = p.orders_sn
+                INNER JOIN dbo.orders AS o
+                    ON o.orders_sn = p.orders_sn
                 INNER JOIN dbo.ticket_plan_kind AS k
                     ON k.ticket_plan_kind_code = p.ticket_plan_kind_code
                 WHERE p.owner_id = @ownerId
                     AND p.valid_status = 'Active'
-                    AND i.order_items_payment_state = 'Paid'
+                    AND o.orders_overall_payment_state IN ('Paid', 'UnPaid')
+                    AND i.order_items_payment_state IN ('Paid', 'UnPaid')
+                    AND o.orders_overall_payment_state = i.order_items_payment_state
                 ORDER BY p.pass_sn;
                 """;
 
@@ -447,6 +461,7 @@ namespace gym_system.Infrastructures
             const string currentSql = """
                 SELECT TOP (1)
                     p.pass_id,
+                    i.order_items_payment_state,
                     p.ticket_plan_kind_code,
                     p.ticket_plan_kind_type,
                     p.valid_status,
@@ -456,10 +471,15 @@ namespace gym_system.Infrastructures
                 FROM dbo.sdt_ticket_pass AS p
                 INNER JOIN dbo.order_items AS i
                     ON i.order_items_sn = p.order_items_sn
+                    AND i.orders_sn = p.orders_sn
+                INNER JOIN dbo.orders AS o
+                    ON o.orders_sn = p.orders_sn
                 WHERE p.owner_id = @ownerId
                     AND p.valid_status = 'Active'
-                    AND i.order_items_payment_state = 'Paid'
-                ORDER BY i.order_items_paid_at ASC, p.pass_sn ASC;
+                    AND o.orders_overall_payment_state IN ('Paid', 'UnPaid')
+                    AND i.order_items_payment_state IN ('Paid', 'UnPaid')
+                    AND o.orders_overall_payment_state = i.order_items_payment_state
+                ORDER BY o.orders_create_dt ASC, p.pass_sn ASC;
                 """;
 
             var current = await _session.Connection.QueryFirstOrDefaultAsync<ActivePassRow>(
@@ -479,7 +499,7 @@ namespace gym_system.Infrastructures
                         ? null : DateOnly.FromDateTime(current.valid_sdate.Value),
                     TicketType = current.ticket_plan_kind_type,
                     TicketValidState = current.valid_status,
-                    TicketPaymentState = "Paid",
+                    TicketPaymentState = current.order_items_payment_state,
                     TicketRemainCount = current.ticket_plan_kind_type.Equals("PACK", StringComparison.OrdinalIgnoreCase)
                         ? current.credits_remaining
                         : null,
@@ -509,7 +529,7 @@ namespace gym_system.Infrastructures
                         k.ticket_plan_family_code,
                         p.renewed_from_pass_sn,
                         k.ticket_plan_kind_default_expire_days,
-                        i.order_items_paid_at,
+                        o.orders_create_dt,
                         source.valid_status AS source_valid_status,
                         source.valid_edate AS source_valid_edate,
                         source.ended_at AS source_ended_at,
@@ -517,14 +537,18 @@ namespace gym_system.Infrastructures
                     FROM dbo.sdt_ticket_pass AS p WITH (UPDLOCK, HOLDLOCK)
                     INNER JOIN dbo.order_items AS i
                         ON i.order_items_sn = p.order_items_sn
+                        AND i.orders_sn = p.orders_sn
+                    INNER JOIN dbo.orders AS o
+                        ON o.orders_sn = p.orders_sn
                     INNER JOIN dbo.ticket_plan_kind AS k
                         ON k.ticket_plan_kind_code = p.ticket_plan_kind_code
                     LEFT JOIN dbo.sdt_ticket_pass AS source
                         ON source.pass_sn = p.renewed_from_pass_sn
                     WHERE p.owner_id = @ownerId
                       AND p.valid_status = 'UnActive'
-                      AND i.order_items_payment_state = 'Paid'
-                      AND i.order_items_paid_at IS NOT NULL
+                      AND o.orders_overall_payment_state IN ('Paid', 'UnPaid')
+                      AND i.order_items_payment_state IN ('Paid', 'UnPaid')
+                      AND o.orders_overall_payment_state = i.order_items_payment_state
                       AND (@includeSingle = 1 OR p.ticket_plan_kind_code <> 'SINGLE')
                       AND
                       (
@@ -542,7 +566,7 @@ namespace gym_system.Infrastructures
                             WHEN p.renewed_from_pass_sn IS NOT NULL THEN 1
                             ELSE 2
                         END,
-                        i.order_items_paid_at ASC,
+                        o.orders_create_dt ASC,
                         p.pass_sn ASC;
                     """;
 
@@ -573,16 +597,16 @@ namespace gym_system.Infrastructures
                             StringComparison.OrdinalIgnoreCase) == true
                                 ? next.source_ended_at
                                 : next.source_valid_edate;
-                        if (sourceEndAt is null || next.order_items_paid_at is null)
+                        if (sourceEndAt is null)
                         {
-                            throw new InvalidOperationException("續約票缺少來源結束日或付款時間");
+                            throw new InvalidOperationException("續約票缺少來源結束日");
                         }
 
                         var sourceEndDate = DateOnly.FromDateTime(sourceEndAt.Value);
-                        var paidDate = DateOnly.FromDateTime(next.order_items_paid_at.Value);
+                        var orderCreatedDate = DateOnly.FromDateTime(next.orders_create_dt);
                         activationDate = TicketActivationSchedule.GetRenewalStartDate(
                             sourceEndDate,
-                            paidDate,
+                            orderCreatedDate,
                             next.source_end_reason?.Equals(
                                 TicketEndReason.Depleted.ToString(), StringComparison.OrdinalIgnoreCase) == true
                                 ? TicketEndReason.Depleted : TicketEndReason.Expire);
@@ -819,7 +843,7 @@ namespace gym_system.Infrastructures
             public string? ticket_plan_family_code { get; init; }
             public int? renewed_from_pass_sn { get; init; }
             public int? ticket_plan_kind_default_expire_days { get; init; }
-            public DateTime? order_items_paid_at { get; init; }
+            public DateTime orders_create_dt { get; init; }
             public string? source_valid_status { get; init; }
             public DateTime? source_valid_edate { get; init; }
             public DateTime? source_ended_at { get; init; }
@@ -849,6 +873,7 @@ namespace gym_system.Infrastructures
 
         private sealed class ActivePassRow
         {
+            public string order_items_payment_state { get; init; } = string.Empty;
             public string pass_id { get; init; } = string.Empty;
             public string ticket_plan_kind_code { get; init; } = string.Empty;
             public string ticket_plan_kind_type { get; init; } = string.Empty;

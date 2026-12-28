@@ -85,10 +85,7 @@ namespace gym_system.Application.OrdersUseCase.Services
                     throw new InvalidOperationException("學生沒有 Profile");
                 }
 
-                if (request.PaymentStatus == PaymentState.Paid)
-                {
-                    await _ticketPassRepository.LockOwnerAsync(studentId, ct);
-                }
+                await _ticketPassRepository.LockOwnerAsync(studentId, ct);
 
                 var context = await _ticketPlanEligibilityService.GetEligibilityContextAsync(studentId, ct);
                 if (context is null)
@@ -132,7 +129,7 @@ namespace gym_system.Application.OrdersUseCase.Services
                         "學生不符合此票券購買資格");
                 }
 
-                if (isRenewal && request.PaymentStatus == PaymentState.Paid)
+                if (isRenewal)
                 {
                     var evaluation = await _renewalEligibilityService.EvaluateAsync(
                         studentId,
@@ -199,11 +196,6 @@ namespace gym_system.Application.OrdersUseCase.Services
                     buyAt: buyAt);
                 order.AddItem(item);
 
-                if (request.PaymentStatus != PaymentState.Paid)
-                {
-                    continue;
-                }
-
                 for (var index = 0; index < request.Quantity; index++)
                 {
                     passes.Add(TicketPass.IssueQueued(
@@ -215,7 +207,7 @@ namespace gym_system.Application.OrdersUseCase.Services
                         paymentState: request.PaymentStatus,
                         issuedAt: buyAt,
                         renewedFromPassSn: renewalSourcePassSn,
-                        paidAt: buyAt));
+                        paidAt: item.PaidAt));
                 }
             }
 

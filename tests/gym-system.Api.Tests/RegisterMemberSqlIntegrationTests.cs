@@ -19,8 +19,32 @@ namespace gym_system.Api.Tests;
 [Collection("Ticket SQL")]
 public sealed class RegisterMemberSqlIntegrationTests
 {
-    [SqlServerFact] // E01/E12: registration -> unpaid -> member payment.
-    public async Task RegisterUnpaidThenPay_ShouldUseCurrentMemberRulesAndPaidDate()
+    [Fact]
+    public async Task RegisterMember_02_01_ShouldActivateMonthlyAndSyncProfile_WhenUnpaid()
+    {
+        await using var f = new TicketSqlFixture();
+        var plan = await f.AddPlan(days: 30);
+        using var scope = f.Provider.CreateScope();
+        var result = await scope.ServiceProvider.GetRequiredService<RegisterMemberHandler>().Handle(new()
+        {
+            Members = [new() { Name = f.Marker, Phone = f.NewPhone() }],
+            TicketPurchase = new() { TicketPlanKindId = plan, PaymentStatus = PaymentState.UnPaid }
+        });
+        var user = Assert.Single(result.MemberIds);
+        f.TrackUser(user);
+        var row = Assert.Single(await f.Issuance(user));
+        row.Verify(user, result.OrderId, plan, PaymentState.UnPaid, f.Clock.Now());
+        Assert.Equal("Active", row.Status);
+        Assert.Equal(row.PassId, row.CurrentId);
+        Assert.Equal("UnPaid", row.CurrentPayment);
+        Assert.Equal("Active", row.CurrentStatus);
+        Assert.Equal(f.Clock.Now().Date, row.Start);
+        Assert.Equal(f.Clock.Now().Date.AddDays(29), row.End);
+        Assert.Equal(row.End, row.CurrentExpiry);
+    }
+
+    [Fact]
+    public async Task RegisterMember_02_01_ShouldPersistOneUnpaidPass_WhenRegistered()
     {
         await using var f = new TicketSqlFixture();
         var plan = await f.AddPlan();
@@ -32,21 +56,13 @@ public sealed class RegisterMemberSqlIntegrationTests
         });
         var user = Assert.Single(result.MemberIds);
         f.TrackUser(user);
-        using var c = f.Open();
-        Assert.Equal(0, await Dapper.SqlMapper.ExecuteScalarAsync<int>(c, "SELECT COUNT(*) FROM dbo.sdt_ticket_pass WHERE owner_id=@user", new { user }));
+        var row = Assert.Single(await f.Issuance(user));
+        row.Verify(user, result.OrderId, plan, PaymentState.UnPaid, f.Clock.Now());
+        Assert.Equal(1, row.Quantity);
+        Assert.Equal(100m, row.Amount);
         var role = await scope.ServiceProvider.GetRequiredService<IUserRoleRepository>().GetUserRoleAsync(user, UserRoleCode.Student, default);
         Assert.Equal(f.Clock.Now(), role!.AssignedAt);
-        await f.AddRule(plan, "NEW_ONLY");
-        f.Clock.Value = f.Clock.Value.AddDays(2);
-        await scope.ServiceProvider.GetRequiredService<gym_system.Application.OrdersUseCase.Commands.PayOrder.PayOrderHandler>().Handle(new()
-        {
-            OrderId = result.OrderId!, PaymentMethod = "Cash", OperatorId = f.Marker
-        });
-        var passSn = await Dapper.SqlMapper.QuerySingleAsync<int>(c, "SELECT pass_sn FROM dbo.sdt_ticket_pass WHERE owner_id=@user", new { user });
-        var pass = await f.Pass(passSn);
-        Assert.Equal("Active", pass.Status);
-        Assert.Equal(f.Clock.Now(), pass.PaidAt);
-        Assert.Equal(f.Clock.Now().Date, pass.Start);
+        // Actual activation is covered in Phase 03. Collection after eligibility changes belongs to Phase 05.
     }
 
     [SqlServerFact] // E07/E11: actual rollback leaves no registration.

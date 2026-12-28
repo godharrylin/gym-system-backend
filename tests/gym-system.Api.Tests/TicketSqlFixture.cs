@@ -1,4 +1,6 @@
 using Dapper;
+using gym_system.Application.OrdersUseCase.Commands.CreateOrder;
+using gym_system.Domain.Enums;
 using gym_system.Application.MembersUseCase.Commands.RegisterMember;
 using gym_system.Application.OrdersUseCase.Commands.PayOrder;
 using gym_system.Application.OrdersUseCase.Services;
@@ -29,7 +31,7 @@ internal sealed class TicketSqlFixture : IAsyncDisposable
     private readonly List<int> _plans = [];
     private readonly List<string> _rules = [];
 
-    public TicketSqlFixture()
+    public TicketSqlFixture(Action<IServiceCollection>? configure = null)
     {
         _connectionString = Environment.GetEnvironmentVariable("TEST_DB_CONNECTION")
             ?? throw new InvalidOperationException("TEST_DB_CONNECTION must explicitly select the development database.");
@@ -48,6 +50,8 @@ internal sealed class TicketSqlFixture : IAsyncDisposable
         services.AddScoped<RegisterMemberHandler>();
         services.AddScoped<CancelQueuedRenewalHandler>();
         services.AddScoped<GetStudentTicketPassesHandler>();
+        services.AddScoped<CreateOrderHandler>();
+        configure?.Invoke(services);
         Provider = services.BuildServiceProvider();
     }
 
@@ -113,35 +117,58 @@ internal sealed class TicketSqlFixture : IAsyncDisposable
 
     public async Task<SqlPassState> SeedPass(string user, string code, string status = "UnActive",
         DateTime? start = null, DateTime? end = null, DateTime? paidAt = null,
-        int? source = null, DateTime? endedAt = null, string? reason = null, int? remaining = null)
+        int? source = null, DateTime? endedAt = null, string? reason = null, int? remaining = null,
+        DateTime? orderCreatedAt = null, DateTime? issuedAt = null, PaymentState paymentState = PaymentState.Paid)
     {
         if (!_users.Contains(user)) throw new InvalidOperationException("Test does not own this user.");
         using var c = Open();
         using var tx = c.BeginTransaction();
+        var created = orderCreatedAt ?? paidAt ?? Clock.Now();
+        var issued = issuedAt ?? created;
+        var state = paymentState.ToString();
+        DateTime? collected = paymentState == PaymentState.Paid ? paidAt ?? created : null;
         var order = await c.QuerySingleAsync<int>("""
             INSERT dbo.orders (order_buy_date,orders_buyer_id,orders_buyer_name,orders_overall_payment_state,
-                orders_total_amount,orders_actual_amount,orders_create_pn)
-            OUTPUT inserted.orders_sn VALUES (@paidAt,@user,@Marker,'Paid',100,100,@Marker);
-            """, new { paidAt = paidAt ?? Clock.Now(), user, Marker }, tx);
+                orders_total_amount,orders_actual_amount,orders_create_pn,orders_create_dt)
+            OUTPUT inserted.orders_sn VALUES (@created,@user,@Marker,@state,100,100,@Marker,@created);
+            """, new { created, user, Marker, state }, tx);
         var item = await c.QuerySingleAsync<int>("""
             INSERT dbo.order_items (orders_sn,order_items_buy_date,order_items_type,order_items_ref_id,
                 order_items_name,order_items_payment_state,order_items_paid_at,order_items_payment_method,
                 order_items_unit_price,order_items_total_amount,order_items_actual_amount,order_items_quantity)
-            OUTPUT inserted.order_items_sn VALUES (@order,@paidAt,'Ticket',@code,@Marker,'Paid',@paidAt,'Cash',100,100,100,1);
-            """, new { order, paidAt = paidAt ?? Clock.Now(), code, Marker }, tx);
+            OUTPUT inserted.order_items_sn VALUES (@order,@created,'Ticket',@code,@Marker,@state,@collected,'Cash',100,100,100,1);
+            """, new { order, created, code, Marker, state, collected }, tx);
         var sn = await c.QuerySingleAsync<int>("""
             INSERT dbo.sdt_ticket_pass (create_dt,orders_sn,order_items_sn,owner_id,ticket_plan_kind_code,
                 ticket_plan_kind_type,renewed_from_pass_sn,valid_status,valid_sdate,valid_edate,
                 ended_at,end_reason,credits_total,credits_remaining,create_pn)
             OUTPUT inserted.pass_sn
-            SELECT @paidAt,@order,@item,@user,@code,k.ticket_plan_kind_type,@source,@status,@start,@end,
+            SELECT @issued,@order,@item,@user,@code,k.ticket_plan_kind_type,@source,@status,@start,@end,
                 @endedAt,@reason,k.ticket_plan_kind_default_credit,
                 COALESCE(@remaining,k.ticket_plan_kind_default_credit),@Marker
             FROM dbo.ticket_plan_kind k WHERE k.ticket_plan_kind_code=@code;
             """, new { order, item, user, code, source, status, start, end, endedAt, reason, remaining,
-                paidAt = paidAt ?? Clock.Now(), Marker }, tx);
+                issued, Marker }, tx);
         tx.Commit();
         return await Pass(sn);
+    }
+
+    // Simulates collection on fixture-owned data only. Phase 05 covers the actual payment handler.
+    public async Task Collect(SqlPassState pass, DateTime at)
+    {
+        using var db = Open();
+        using var tx = db.BeginTransaction();
+        var keys = new { pass.OrderSn, pass.ItemSn, Marker, at };
+        Assert.Equal(1, await db.ExecuteAsync("""
+            UPDATE dbo.orders SET orders_overall_payment_state='Paid'
+            WHERE orders_sn=@OrderSn AND orders_buyer_name=@Marker AND orders_overall_payment_state='UnPaid'
+            """, keys, tx));
+        Assert.Equal(1, await db.ExecuteAsync("""
+            UPDATE dbo.order_items SET order_items_payment_state='Paid',order_items_paid_at=@at
+            WHERE orders_sn=@OrderSn AND order_items_sn=@ItemSn AND order_items_payment_state='UnPaid'
+              AND order_items_paid_at IS NULL
+            """, keys, tx));
+        tx.Commit();
     }
 
     public async Task<SqlPassState> Pass(int sn)
@@ -154,6 +181,53 @@ internal sealed class TicketSqlFixture : IAsyncDisposable
                 p.renewed_from_pass_sn AS Source,i.order_items_paid_at AS PaidAt
             FROM dbo.sdt_ticket_pass p JOIN dbo.order_items i ON i.order_items_sn=p.order_items_sn WHERE p.pass_sn=@sn
             """, new { sn });
+    }
+
+    // ISqlSession is internal. Resolve the scoped production transaction without opening another one.
+    public static System.Data.IDbTransaction ActiveTransaction(IServiceProvider services)
+    {
+        var type = typeof(gym_system.Infrastructures.Connections.ISqlConnectionFactory).Assembly
+            .GetType("gym_system.Infrastructures.Connections.ISqlSession", throwOnError: true)!;
+        var session = services.GetRequiredService(type);
+        return Assert.IsAssignableFrom<System.Data.IDbTransaction>(type.GetProperty("Transaction")!.GetValue(session));
+    }
+
+    public CreateOrderCommand Cart(string user, string plan, PaymentState state = PaymentState.UnPaid, int quantity = 1) =>
+        new()
+        {
+            BuyerId = user, PaymentStatus = state, OperatorId = Marker, PaymentMethod = "Cash",
+            TicketPurchase = new() { TicketPlanKindCode = plan, BeneficiaryStudentIds = [user], Quantity = quantity }
+        };
+
+    public async Task<string> Buy(CreateOrderCommand command)
+    {
+        using var scope = Provider.CreateScope();
+        var result = await scope.ServiceProvider.GetRequiredService<CreateOrderHandler>().Handle(command);
+        Assert.True(result.Success);
+        return Assert.IsType<string>(result.OrderId);
+    }
+
+    // A left join keeps missing tickets visible. Check both foreign key values independently.
+    public async Task<IssuanceRow[]> Issuance(string user)
+    {
+        using var db = Open();
+        return (await db.QueryAsync<IssuanceRow>("""
+            SELECT o.orders_sn OrderSn, o.orders_id OrderId, o.orders_create_dt Created,
+                o.orders_overall_payment_state OrderState, o.orders_actual_amount Amount,
+                i.order_items_sn ItemSn, i.order_items_ref_id PlanCode, i.order_items_payment_state ItemState,
+                i.order_items_paid_at PaidAt, i.order_items_quantity Quantity, i.order_items_actual_amount ItemAmount,
+                p.pass_sn PassSn, p.pass_id PassId, p.owner_id Owner, p.orders_sn PassOrderSn,
+                p.ticket_plan_kind_code PassPlan, p.create_dt Issued, p.valid_status Status,
+                p.valid_sdate [Start], p.valid_edate [End], p.renewed_from_pass_sn Source,
+                s.sdt_cur_ticket_id CurrentId, s.sdt_cur_ticket_valid_state CurrentStatus,
+                s.sdt_cur_ticket_expire_dt CurrentExpiry, s.sdt_cur_ticket_payment_state CurrentPayment
+            FROM dbo.orders o
+            JOIN dbo.sdt_profile s ON s.usr_id=o.orders_buyer_id
+            LEFT JOIN dbo.order_items i ON i.orders_sn=o.orders_sn
+            LEFT JOIN dbo.sdt_ticket_pass p ON p.order_items_sn=i.order_items_sn
+            WHERE o.orders_buyer_id=@user
+            ORDER BY o.orders_create_dt, p.pass_sn
+            """, new { user })).ToArray();
     }
 
     public async Task<T> Transaction<T>(Func<IServiceProvider, Task<T>> action)
@@ -211,6 +285,53 @@ internal sealed class FixedTaipeiClock : IClock
     public DateOnly Today() => DateOnly.FromDateTime(Value);
 }
 
+internal sealed record IssuanceRow
+{
+    public int OrderSn { get; init; }
+    public string OrderId { get; init; } = "";
+    public DateTime Created { get; init; }
+    public string OrderState { get; init; } = "";
+    public decimal Amount { get; init; }
+    public int ItemSn { get; init; }
+    public string PlanCode { get; init; } = "";
+    public string ItemState { get; init; } = "";
+    public DateTime? PaidAt { get; init; }
+    public int Quantity { get; init; }
+    public decimal ItemAmount { get; init; }
+    public int? PassSn { get; init; }
+    public string? PassId { get; init; }
+    public string? Owner { get; init; }
+    public int? PassOrderSn { get; init; }
+    public string? PassPlan { get; init; }
+    public DateTime? Issued { get; init; }
+    public string? Status { get; init; }
+    public DateTime? Start { get; init; }
+    public DateTime? End { get; init; }
+    public int? Source { get; init; }
+    public string? CurrentId { get; init; }
+    public string? CurrentStatus { get; init; }
+    public DateTime? CurrentExpiry { get; init; }
+    public string? CurrentPayment { get; init; }
+
+    public void Verify(string user, string? order, string plan, PaymentState state, DateTime at)
+    {
+        Assert.Equal(order, OrderId);
+        Assert.Equal(state.ToString(), OrderState);
+        Assert.Equal(OrderState, ItemState);
+        Assert.Equal(state == PaymentState.Paid ? (DateTime?)at : null, PaidAt);
+        Assert.True(ItemSn > 0);
+        Assert.NotNull(PassSn);
+        Assert.False(string.IsNullOrEmpty(PassId));
+        Assert.Equal(user, Owner);
+        Assert.Equal(OrderSn, PassOrderSn);
+        Assert.Equal(plan, PlanCode);
+        Assert.Equal(plan, PassPlan);
+        Assert.Equal(at, Created);
+        Assert.Equal(Created, Issued);
+        Assert.Equal(Amount, ItemAmount);
+    }
+}
+
 internal sealed class SqlPassState
 {
     public int Sn { get; set; }
@@ -224,5 +345,5 @@ internal sealed class SqlPassState
     public DateTime? EndedAt { get; set; }
     public string? Reason { get; set; }
     public int? Source { get; set; }
-    public DateTime PaidAt { get; set; }
+    public DateTime? PaidAt { get; set; }
 }

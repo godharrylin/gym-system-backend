@@ -13,11 +13,11 @@ public sealed class RenewalActivationDateTests
     [InlineData(TicketEndReason.Expire, 15, 16)]
     [InlineData(TicketEndReason.Expire, 16, 16)]
     [InlineData(TicketEndReason.Expire, 17, 17)]
-    public void Renewal_ShouldDistinguishDepletionFromExpiry_WithoutStartingBeforePayment(
-        TicketEndReason reason, int paidDay, int expectedDay)
+    public void Renewal_03_05_ShouldRespectOrderDate_WhenComparingDepletionAndExpiry(
+        TicketEndReason reason, int orderDay, int expectedDay)
     {
         var result = TicketActivationSchedule.GetRenewalStartDate(
-            new DateOnly(2026, 10, 15), new DateOnly(2026, 10, paidDay), reason);
+            new DateOnly(2026, 10, 15), new DateOnly(2026, 10, orderDay), reason);
         Assert.Equal(new DateOnly(2026, 10, expectedDay), result);
         Assert.Equal(result.AddDays(29), TicketActivationSchedule.GetEndDate(result, 30));
     }

@@ -166,6 +166,118 @@ public sealed class InMemoryTicketPassReconcileTests
         Assert.Equal(TicketValidStatus.Expire, source.ValidStatus);
     }
 
+    [Fact]
+    public async Task Memory_03_01_ShouldUseBuyAt_WhenIssueAndPaymentOrderDiffer()
+    {
+        using var fixture = new Fixture();
+        await fixture.SeedOrder("later", Now.AddDays(-3), Now.AddDays(-3), Now.AddDays(-2));
+        await fixture.SeedOrder("earlier", Now.AddDays(-4), Now.AddDays(-1), Now);
+        Assert.Equal("earlier", (await fixture.Reconcile())?.TicketId);
+    }
+
+    [Fact]
+    public async Task Memory_03_01_ShouldUseBuyAtForUnpaidOrders()
+    {
+        using var fixture = new Fixture();
+        await fixture.SeedOrder("later", Now.AddSeconds(-2), Now.AddSeconds(-2), null);
+        await fixture.SeedOrder("earlier", Now.AddSeconds(-3), Now, null);
+        var current = await fixture.Reconcile();
+        Assert.Equal("earlier", current?.TicketId);
+        Assert.Equal("UnPaid", current?.TicketPaymentState);
+    }
+
+    [Fact]
+    public async Task Memory_03_01_ShouldUseIssuedAt_WhenOrdersAreAbsent()
+    {
+        using var fixture = new Fixture();
+        var later = Queue("later", paidAt: Now.AddDays(-1));
+        var earlier = Queue("earlier", issuedAt: Now.AddDays(-2), paidAt: Now);
+        await fixture.Seed(later, earlier);
+        Assert.Equal("earlier", (await fixture.Reconcile())?.TicketId);
+    }
+
+    [Fact]
+    public async Task Memory_03_01_ShouldReturnGlobalPassNumbers_WhenAddingMultipleBatches()
+    {
+        using var fixture = new Fixture();
+        var first = await fixture.Seed(Queue("first"), Queue("second"));
+        var second = await fixture.Seed(Queue("third"), Queue("fourth"));
+        Assert.Equal(new[] { 1, 2, 3, 4 }, first.Concat(second).Select(x => x.PassSn));
+        Assert.Equal("first", (await fixture.Reconcile())?.TicketId);
+    }
+
+    [Fact]
+    public async Task Memory_03_02_ShouldPreferUnpaidDirectRenewal_WhenSourceJustExpired()
+    {
+        using var fixture = new Fixture();
+        var old = Source("old", TicketValidStatus.Expire, Today.AddDays(-2));
+        var source = Source("source", TicketValidStatus.Active, Today.AddDays(-1));
+        var direct = TicketPass.IssueQueued("direct", "U1", "new", "new-item", Plan("MONTHLY"),
+            PaymentState.UnPaid, Now.AddDays(-1), renewedFromPassSn: 2);
+        await fixture.Seed(old, source, Queue("other", source: 1, paidAt: Now.AddDays(-3)), direct);
+        var selected = await fixture.Reconcile();
+        Assert.Equal("direct", selected?.TicketId);
+        Assert.Equal("UnPaid", selected?.TicketPaymentState);
+        Assert.Equal(Today, direct.ValidStartDate);
+    }
+
+    [Fact]
+    public async Task Memory_03_06_ShouldIncludeUnpaidInQueueAndSources_WhenEligible()
+    {
+        using var fixture = new Fixture();
+        var pass = TicketPass.IssueQueued("pending", "U1", "order", "item", Plan("MONTHLY"),
+            PaymentState.UnPaid, Now);
+        await fixture.Seed(pass);
+        Assert.True(await fixture.Repository.HasQueuedPassAsync("U1", default));
+        for (var i = 0; i < 3; i++)
+        {
+            var current = await fixture.Reconcile(Today.AddDays(i));
+            Assert.Equal(pass.Id, current?.TicketId);
+            Assert.Equal("UnPaid", current?.TicketPaymentState);
+            Assert.Equal(Today, current?.TicketStartDate);
+        }
+        var source = await fixture.Repository.FindLatestRenewalSourceAsync("U1", "MONTHLY", false, default);
+        Assert.Equal(1, source?.PassSn);
+    }
+
+    [Fact]
+    public async Task Memory_03_08_ShouldUseBuyDate_WhenRenewalPaidAfterDepletion()
+    {
+        using var fixture = new Fixture();
+        await fixture.Seed(Source("source", TicketValidStatus.Depleted, Today.AddDays(-5)));
+        await fixture.SeedOrder("renewal", Now.AddDays(-3), Now.AddDays(-1), Now, source: 1);
+        var current = await fixture.Reconcile();
+        Assert.Equal("renewal", current?.TicketId);
+        Assert.Equal(Today.AddDays(-3), current?.TicketStartDate);
+    }
+
+    [Fact]
+    public async Task Memory_03_06_ShouldRejectMixedActivePasses()
+    {
+        using var fixture = new Fixture();
+        var paid = Queue("paid");
+        var unpaid = Queue("unpaid", state: PaymentState.UnPaid);
+        paid.Activate(Today);
+        unpaid.Activate(Today);
+        await fixture.Seed(paid, unpaid);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Reconcile());
+        Assert.Contains("多張 Active", error.Message);
+    }
+
+    [Fact]
+    public async Task Memory_03_02_ShouldYieldSingleToUnpaidMonthlyAndResume()
+    {
+        using var fixture = new Fixture();
+        var single = Queue("single", "SINGLE", paidAt: Now.AddDays(-1));
+        single.Activate(Today.AddDays(-1));
+        single.UseCredit(Now);
+        await fixture.Seed(single, Queue("monthly", state: PaymentState.UnPaid));
+        Assert.Equal("monthly", (await fixture.Reconcile())?.TicketId);
+        Assert.Equal(TicketValidStatus.UnActive, single.ValidStatus);
+        Assert.Equal("single", (await fixture.Reconcile(Today.AddDays(30)))?.TicketId);
+        Assert.Equal(2, single.CreditsRemaining);
+    }
+
     private static TicketPlanKind Plan(string code, string? family = null) => new()
     {
         Id = code, Name = code, FamilyCode = family ?? code,
@@ -176,12 +288,14 @@ public sealed class InMemoryTicketPassReconcileTests
     };
 
     private static TicketPass Queue(string id, string code = "MONTHLY", string? family = null,
-        int? source = null, DateTime? paidAt = null) => TicketPass.IssueQueued(
-            id, "U1", "ORDER", "ITEM", Plan(code, family), PaymentState.Paid,
-            issuedAt: paidAt ?? Now, renewedFromPassSn: source, paidAt: paidAt ?? Now);
+        int? source = null, DateTime? paidAt = null, PaymentState state = PaymentState.Paid,
+        DateTime? issuedAt = null) => TicketPass.IssueQueued(
+            id, "U1", "order-" + id, "item-" + id, Plan(code, family), state,
+            issuedAt: issuedAt ?? paidAt ?? Now, renewedFromPassSn: source,
+            paidAt: state == PaymentState.Paid ? paidAt ?? Now : null);
 
     private static TicketPass Source(string id, TicketValidStatus status, DateOnly end) =>
-        TicketPass.Rehydrate(id, "U1", "ORDER", "ITEM", Plan("MONTHLY"),
+        TicketPass.Rehydrate(id, "U1", "order-" + id, "item-" + id, Plan("MONTHLY"),
             end.AddDays(-29), end, status, PaymentState.Paid,
             issuedAt: end.AddDays(-29).ToDateTime(TimeOnly.MinValue), creditsTotal: 0, creditsRemaining: 0,
             endedAt: status == TicketValidStatus.Active ? null : end.ToDateTime(TimeOnly.MinValue),
@@ -195,8 +309,23 @@ public sealed class InMemoryTicketPassReconcileTests
             .AddInfrastructureInMemory().BuildServiceProvider();
         public ITicketPassRepository Repository { get; }
         public Fixture() => Repository = _provider.GetRequiredService<ITicketPassRepository>();
+        public async Task SeedOrder(string id, DateTime created, DateTime issued, DateTime? paid, int? source = null)
+        {
+            var order = Order.Create("order-" + id, "U1", "Student", 100, 100,
+                paid.HasValue ? OrderOverallPaymentState.Paid : OrderOverallPaymentState.UnPaid,
+                "ADMIN", created);
+            var item = OrderItem.CreateTicketItem("item-" + id, order.Id, "MONTHLY", "Monthly", 100, 100, 100,
+                UnitType.Pieces, 1, 0, null, null, null, OrderItemPaymentMethod.Cash, OrderItemPaymentState.UnPaid, created);
+            if (paid.HasValue) item.MarkPaid(paid.Value);
+            order.AddItem(item);
+            var persisted = await _provider.GetRequiredService<IOrderRepository>().AddAsync(order, default);
+            var pass = TicketPass.IssueQueued(id, "U1", order.Id, item.Id, Plan("MONTHLY"),
+                paid.HasValue ? PaymentState.Paid : PaymentState.UnPaid, issued, renewedFromPassSn: source, paidAt: paid);
+            await Repository.AddRangeAsync([pass], persisted, default);
+        }
+
         public Task<IReadOnlyList<TicketPassPersistenceResult>> Seed(params TicketPass[] passes) =>
-            Repository.AddRangeAsync(passes, new OrderPersistenceResult { OrderSn = 1, OrderId = "ORDER" },
+            Repository.AddRangeAsync(passes, new OrderPersistenceResult { OrderSn = 1, OrderId = passes[0].OrderId },
                 CancellationToken.None);
         public Task<gym_system.Domain.Entities.Members.CurrentTicketSnapshot?> Reconcile(DateOnly? today = null) =>
             Repository.ReconcileCurrentAsync("U1", today ?? Today, Now, "ADMIN", CancellationToken.None);

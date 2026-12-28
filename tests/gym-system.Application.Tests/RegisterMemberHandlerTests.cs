@@ -150,7 +150,7 @@ namespace gym_system.Application.Tests
         }
 
         [Fact]
-        public async Task Handle_ShouldCreateUnpaidOrderWithoutPass()
+        public async Task RegisterMember_02_01_ShouldIssueOnePass_WhenUnpaid()
         {
             var sut = CreateSut();
             var command = new RegisterMembersCommand
@@ -169,8 +169,18 @@ namespace gym_system.Application.Tests
             var item = Assert.Single(order.Items);
             Assert.Equal(OrderItemPaymentState.UnPaid, item.PaymentState);
             Assert.Null(item.PaidAt);
-            Assert.Empty(sut.PassRepository.StoredPasses);
-            Assert.Empty(sut.ProfileRepository.UpdatedSnapshots);
+            Assert.Equal(OrderOverallPaymentState.UnPaid, order.PaymentState);
+            var pass = Assert.Single(sut.PassRepository.StoredPasses);
+            Assert.Equal(order.BuyerId, pass.OwnerId);
+            Assert.Equal(order.Id, pass.OrderId);
+            Assert.Equal(item.Id, pass.OrderItemId);
+            Assert.Equal(PaymentState.UnPaid, pass.PaymentState);
+            Assert.Equal(order.BuyAt, pass.IssuedAt);
+            Assert.Null(pass.PaidAt);
+            Assert.Equal(new[] { "Lock:" + pass.OwnerId, "Insert", "Reconcile:" + pass.OwnerId },
+                sut.PassRepository.Calls);
+            Assert.Equal(1, sut.UnitOfWork.CommitCount);
+            Assert.Equal(0, sut.UnitOfWork.RollbackCount);
         }
 
         [Fact]
@@ -687,6 +697,7 @@ namespace gym_system.Application.Tests
 
         private sealed class FakeTicketPassRepository : ITicketPassRepository
         {
+            public List<string> Calls { get; } = [];
             public List<TicketPass> StoredPasses { get; } = [];
 
             public Task<IReadOnlyList<TicketPassPersistenceResult>> AddRangeAsync(
@@ -694,6 +705,7 @@ namespace gym_system.Application.Tests
                 OrderPersistenceResult orderPersistence,
                 CancellationToken ct)
             {
+                Calls.Add("Insert");
                 StoredPasses.AddRange(passes);
                 IReadOnlyList<TicketPassPersistenceResult> result = passes.Select((pass, index) => new TicketPassPersistenceResult
                 {
@@ -719,8 +731,11 @@ namespace gym_system.Application.Tests
             public Task<bool> HasQueuedPassAsync(string ownerId, CancellationToken ct) =>
                 throw new NotSupportedException();
 
-            public Task LockOwnerAsync(string ownerId, CancellationToken ct) =>
-                Task.CompletedTask;
+            public Task LockOwnerAsync(string ownerId, CancellationToken ct)
+            {
+                Calls.Add("Lock:" + ownerId);
+                return Task.CompletedTask;
+            }
 
             public Task<CancelledTicketPassResult?> CancelQueuedRenewalAsync(
                 string passId,
@@ -735,6 +750,7 @@ namespace gym_system.Application.Tests
                 string operatorId,
                 CancellationToken ct)
             {
+                Calls.Add("Reconcile:" + ownerId);
                 var active = StoredPasses
                     .Where(x => x.OwnerId == ownerId && x.ValidStatus == TicketValidStatus.Active)
                     .ToList();

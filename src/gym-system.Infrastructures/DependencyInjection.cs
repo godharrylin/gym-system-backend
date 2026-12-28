@@ -479,12 +479,13 @@ namespace gym_system.Infrastructures
             OrderPersistenceResult orderPersistence,
             CancellationToken ct)
         {
+            var firstPassSn = _store.Passes.Count + 1;
             _store.Passes.AddRange(passes);
             IReadOnlyList<TicketPassPersistenceResult> result = passes.Select((pass, index) => new TicketPassPersistenceResult
             {
                 ClientPassId = pass.Id,
                 OwnerId = pass.OwnerId,
-                PassSn = index + 1,
+                PassSn = firstPassSn + index,
                 PassId = pass.Id
             }).ToList();
             return Task.FromResult(result);
@@ -496,11 +497,8 @@ namespace gym_system.Infrastructures
             bool acquireLock,
             CancellationToken ct)
         {
-            var candidates = _store.Passes
-                .Select((pass, index) => new { Pass = pass, PassSn = index + 1 })
-                .Where(x => x.Pass.OwnerId.Equals(ownerId, StringComparison.OrdinalIgnoreCase)
-                    && x.Pass.PaymentState == PaymentState.Paid
-                    && x.Pass.ValidStatus is TicketValidStatus.Active
+            var candidates = GetOwnerPasses(ownerId)
+                .Where(x => x.Pass.ValidStatus is TicketValidStatus.Active
                         or TicketValidStatus.Expire
                         or TicketValidStatus.Depleted
                     && x.Pass.ValidStartDate is not null
@@ -538,12 +536,8 @@ namespace gym_system.Infrastructures
 
         public Task<bool> HasQueuedPassAsync(string ownerId, CancellationToken ct)
         {
-            return Task.FromResult(_store.Passes.Any(x =>
-                x.OwnerId.Equals(ownerId, StringComparison.OrdinalIgnoreCase)
-                && x.PaymentState == PaymentState.Paid
-                && x.ValidStatus == TicketValidStatus.UnActive
-                && x.PaidAt is not null
-                && !IsSingle(x)));
+            return Task.FromResult(GetOwnerPasses(ownerId).Any(x =>
+                x.Pass.ValidStatus == TicketValidStatus.UnActive && !IsSingle(x.Pass)));
         }
 
         public Task LockOwnerAsync(string ownerId, CancellationToken ct) =>
@@ -578,11 +572,7 @@ namespace gym_system.Infrastructures
             string operatorId,
             CancellationToken ct)
         {
-            var ownerPasses = _store.Passes
-                .Select((pass, index) => new InMemoryPassItem(pass, index + 1))
-                .Where(x => x.Pass.OwnerId.Equals(ownerId, StringComparison.OrdinalIgnoreCase)
-                    && x.Pass.PaymentState == PaymentState.Paid)
-                .ToList();
+            var ownerPasses = GetOwnerPasses(ownerId).ToList();
             var active = ownerPasses
                 .Where(x => x.Pass.ValidStatus == TicketValidStatus.Active)
                 .ToList();
@@ -644,7 +634,37 @@ namespace gym_system.Infrastructures
                 break;
             }
 
-            return Task.FromResult(active.SingleOrDefault()?.Pass.ToSnapshot(updatedAt));
+            return Task.FromResult(active.SingleOrDefault()?.ToSnapshot(updatedAt));
+        }
+
+        private IEnumerable<InMemoryPassItem> GetOwnerPasses(string ownerId)
+        {
+            var orders = _store.Orders.ToDictionary(o => o.Id, StringComparer.OrdinalIgnoreCase);
+            for (var index = 0; index < _store.Passes.Count; index++)
+            {
+                var pass = _store.Passes[index];
+                if (!pass.OwnerId.Equals(ownerId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                // Standalone test passes have no backing order.
+                if (!orders.TryGetValue(pass.OrderId, out var order))
+                {
+                    if (pass.PaymentState is PaymentState.Paid or PaymentState.UnPaid)
+                        yield return new(pass, index + 1, pass.IssuedAt, pass.PaymentState);
+                    continue;
+                }
+
+                var item = order.Items.FirstOrDefault(i =>
+                    i.Id.Equals(pass.OrderItemId, StringComparison.OrdinalIgnoreCase));
+                var payment = (order.PaymentState, item?.PaymentState) switch
+                {
+                    (OrderOverallPaymentState.Paid, OrderItemPaymentState.Paid) => PaymentState.Paid,
+                    (OrderOverallPaymentState.UnPaid, OrderItemPaymentState.UnPaid) => PaymentState.UnPaid,
+                    _ => (PaymentState?)null
+                };
+                if (payment.HasValue)
+                    yield return new(pass, index + 1, order.BuyAt, payment.Value);
+            }
         }
 
         private ActivatableInMemoryPass? FindNextActivatable(
@@ -655,7 +675,6 @@ namespace gym_system.Infrastructures
         {
             foreach (var item in ownerPasses
                 .Where(x => x.Pass.ValidStatus == TicketValidStatus.UnActive)
-                .Where(x => x.Pass.PaidAt is not null)
                 .Where(x => includeSingle || !IsSingle(x.Pass))
                 .OrderBy(x => IsSingle(x.Pass) ? 1 : 0)
                 .ThenBy(x =>
@@ -667,7 +686,7 @@ namespace gym_system.Infrastructures
 
                     return x.Pass.RenewedFromPassSn is null ? 2 : 1;
                 })
-                .ThenBy(x => x.Pass.PaidAt ?? DateTime.MinValue)
+                .ThenBy(x => x.OrderCreatedAt)
                 .ThenBy(x => x.PassSn))
             {
                 var activationDate = today;
@@ -692,12 +711,9 @@ namespace gym_system.Infrastructures
                             : DateOnly.FromDateTime(source.EndedAt.Value)
                         : source.ValidEndDate
                             ?? throw new InvalidOperationException("續約來源缺少到期日");
-                    var paidDate = DateOnly.FromDateTime(
-                        item.Pass.PaidAt
-                            ?? throw new InvalidOperationException("續約票缺少付款時間"));
                     activationDate = TicketActivationSchedule.GetRenewalStartDate(
                         sourceEndDate,
-                        paidDate,
+                        DateOnly.FromDateTime(item.OrderCreatedAt),
                         source.EndReason == TicketEndReason.Depleted
                             ? TicketEndReason.Depleted : TicketEndReason.Expire);
                     if (activationDate > today)
@@ -731,7 +747,29 @@ namespace gym_system.Infrastructures
 
         private sealed record ActivatableInMemoryPass(TicketPass Pass, DateOnly ActivationDate);
 
-        private sealed record InMemoryPassItem(TicketPass Pass, int PassSn);
+        private sealed record InMemoryPassItem(TicketPass Pass, int PassSn, DateTime OrderCreatedAt, PaymentState Payment)
+        {
+            public CurrentTicketSnapshot ToSnapshot(DateTime updatedAt)
+            {
+                // The pass retains its issuance state. The order item reflects later payments.
+                var snapshot = Pass.ToSnapshot(updatedAt);
+                if (Payment == Pass.PaymentState)
+                    return snapshot;
+
+                return new CurrentTicketSnapshot
+                {
+                    TicketId = snapshot.TicketId,
+                    PlanCode = snapshot.PlanCode,
+                    TicketStartDate = snapshot.TicketStartDate,
+                    TicketType = snapshot.TicketType,
+                    TicketValidState = snapshot.TicketValidState,
+                    TicketPaymentState = Payment.ToString(),
+                    TicketRemainCount = snapshot.TicketRemainCount,
+                    TicketExpireDate = snapshot.TicketExpireDate,
+                    UpdatedAt = snapshot.UpdatedAt
+                };
+            }
+        }
     }
 
     internal sealed class NoopUnitOfWork : IUnitOfWork

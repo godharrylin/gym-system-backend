@@ -4,11 +4,11 @@ namespace gym_system.Domain.Entities.Tickets
 {
     public static class TicketActivationSchedule
     {
-        public static DateOnly GetRenewalStartDate(DateOnly sourceEndDate, DateOnly paidDate) =>
-            GetRenewalStartDate(sourceEndDate, paidDate, TicketEndReason.Expire);
+        public static DateOnly GetRenewalStartDate(DateOnly sourceEndDate, DateOnly orderCreatedDate) =>
+            GetRenewalStartDate(sourceEndDate, orderCreatedDate, TicketEndReason.Expire);
 
         public static DateOnly GetRenewalStartDate(
-            DateOnly sourceEndDate, DateOnly paidDate, TicketEndReason endReason)
+            DateOnly sourceEndDate, DateOnly orderCreatedDate, TicketEndReason endReason)
         {
             if (endReason is not TicketEndReason.Depleted and not TicketEndReason.Expire)
                 throw new InvalidOperationException("只有耗盡或到期的來源票可以接續");
@@ -16,7 +16,7 @@ namespace gym_system.Domain.Entities.Tickets
             var earliestDate = endReason == TicketEndReason.Depleted
                 ? sourceEndDate
                 : sourceEndDate.AddDays(1);
-            return paidDate > earliestDate ? paidDate : earliestDate;
+            return orderCreatedDate > earliestDate ? orderCreatedDate : earliestDate;
         }
 
         public static DateOnly GetEndDate(DateOnly startDate, int expireDays)

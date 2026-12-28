@@ -280,7 +280,7 @@ public sealed class TicketPurchasabilitySqlTests
     }
 
     [SqlServerFact] // Hidden blocks purchase/payment; paused family adds neither eligibility nor discount.
-    public async Task HiddenAndPausedFamily_ShouldRemainEnforcedAtPurchaseAndPayment()
+    public async Task Purchase_02_02_ShouldKeepOriginalPass_WhenHiddenAndFamilyOperationsFail()
     {
         await using var f = new TicketSqlFixture();
         var user = await f.AddStudent();
@@ -294,6 +294,8 @@ public sealed class TicketPurchasabilitySqlTests
         var unpaid = await f.Transaction(sp => sp.GetRequiredService<TicketPurchaseService>().PurchaseAsync(Request(PaymentState.UnPaid)));
         Assert.Equal(100m, unpaid.ActualAmount);
         Assert.Equal(unpaid.TotalAmount, unpaid.ActualAmount);
+        var original = Assert.Single(await f.Issuance(user));
+        original.Verify(user, unpaid.OrderId, code, PaymentState.UnPaid, f.Clock.Now());
         var error = await Assert.ThrowsAsync<TicketPurchaseRejectedException>(() => f.Transaction(sp =>
             sp.GetRequiredService<TicketPurchaseService>().PurchaseAsync(Request(PaymentState.Paid, [user, other]))));
         Assert.Equal("FAMILY_PURCHASE_NOT_AVAILABLE", error.Code);
@@ -306,7 +308,7 @@ public sealed class TicketPurchasabilitySqlTests
             { OrderId = unpaid.OrderId, PaymentMethod = "Cash", OperatorId = f.Marker }));
         using var c = f.Open();
         Assert.Equal("UnPaid", await c.QuerySingleAsync<string>("SELECT orders_overall_payment_state FROM dbo.orders WHERE orders_id=@OrderId", unpaid));
-        Assert.Equal(0, await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM dbo.sdt_ticket_pass WHERE owner_id=@user", new { user }));
+        Assert.Equal(original, Assert.Single(await f.Issuance(user)));
     }
 
     [SqlServerFact] // S08: full cancellation -> SINGLE -> paid replacement workflow.
