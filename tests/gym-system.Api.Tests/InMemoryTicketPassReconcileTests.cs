@@ -1,3 +1,4 @@
+using gym_system.Domain.Entities.Members;
 using gym_system.Domain.Entities.Orders;
 using gym_system.Domain.Entities.Tickets;
 using gym_system.Domain.Enums;
@@ -13,6 +14,23 @@ public sealed class InMemoryTicketPassReconcileTests
 {
     private static readonly DateOnly Today = new(2026, 9, 7);
     private static readonly DateTime Now = new(2026, 9, 7, 10, 0, 0);
+
+    [Theory]
+    [InlineData(0, "current", "direct")]
+    [InlineData(1, "current", "direct")]
+    [InlineData(0, "old", "unrelated")]
+    [InlineData(0, "missing", "unrelated")]
+    public async Task Memory_04_09_ShouldUseOnlyProjectedDepletedSource_WhenNoActivePass(
+        int daysLater, string projected, string expected)
+    {
+        using var fixture = new Fixture();
+        await fixture.Seed(Source("old", TicketValidStatus.Expire, Today.AddDays(-2)),
+            Source("current", TicketValidStatus.Depleted, Today),
+            Queue("unrelated", source: 1, paidAt: Now.AddDays(-10)),
+            Queue("direct", source: 2, state: PaymentState.UnPaid));
+        await fixture.Project(projected);
+        Assert.Equal(expected, (await fixture.Reconcile(Today.AddDays(daysLater)))?.TicketId);
+    }
 
     [Fact] // S09: the just-ended source's direct renewal precedes older unrelated renewals.
     public async Task Reconcile_ShouldPrioritizeDirectSuccessorOfJustEndedSource()
@@ -309,6 +327,9 @@ public sealed class InMemoryTicketPassReconcileTests
             .AddInfrastructureInMemory().BuildServiceProvider();
         public ITicketPassRepository Repository { get; }
         public Fixture() => Repository = _provider.GetRequiredService<ITicketPassRepository>();
+        public Task Project(string id) => _provider.GetRequiredService<IStudentProfileRepository>()
+            .AddAsync(StudentProfile.Rehydrate("U1", null, new CurrentTicketSnapshot { TicketId = id }), default);
+
         public async Task SeedOrder(string id, DateTime created, DateTime issued, DateTime? paid, int? source = null)
         {
             var order = Order.Create("order-" + id, "U1", "Student", 100, 100,

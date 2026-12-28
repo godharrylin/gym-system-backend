@@ -8,6 +8,7 @@ using gym_system.Application.TicketsUseCase.Services;
 using gym_system.Domain.ClassAttendanceProcessing;
 using gym_system.Domain.Entities.Devices;
 using gym_system.Domain.Repositories;
+using gym_system.Domain.Enums;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -17,7 +18,7 @@ using Xunit;
 namespace gym_system.Api.Tests;
 
 [Collection("Ticket SQL")]
-public sealed class CreditReservationSqlTests
+public sealed partial class CreditReservationSqlTests
 {
     [SqlServerFact]
     public async Task ContinuousAttendanceCreatesMissingRowsAtSubMillisecondTimes()
@@ -605,7 +606,7 @@ public sealed class CreditReservationSqlTests
         await RunWaitingEntry("past-cutoff");
     }
 
-    private async Task RunWaitingEntry(string mode)
+    private async Task RunWaitingEntry(string mode, PaymentState successor = PaymentState.Paid)
     {
         await using var f = new Fixture();
         await using var exiting = new Fixture();
@@ -622,7 +623,16 @@ public sealed class CreditReservationSqlTests
         f.Tickets.Clock.Value = end.AddMinutes(1);
         var id = await f.PendingItem(end);
         var plan = await f.Tickets.AddPlan(type: "M_PASS");
-        await f.Tickets.SeedPass(f.Student, plan, source: f.Pass.Sn, paidAt: end);
+        var queued = await f.Tickets.SeedPass(f.Student, plan, source: f.Pass.Sn, orderCreatedAt: end,
+            paymentState: successor);
+        if (successor == PaymentState.UnPaid)
+        {
+            // Verify eligibility before racing the worker so a rejected candidate fails deterministically.
+            var probe = await f.AddGateEvent(1, f.Now, "Requested");
+            var preparation = await f.Prepare(probe);
+            Assert.True(preparation.SettlementItemSn == id, preparation.Code);
+            await f.CompleteGate(probe, "Failed");
+        }
         var lease = Guid.NewGuid();
         await f.Tickets.Transaction(async sp =>
         {
@@ -657,7 +667,7 @@ public sealed class CreditReservationSqlTests
                   AND outcome='Succeeded' AND affects_presence=1
                 """, new { exitRequest, student=exiting.Student }));
         }
-        if (mode != "timeout")
+        async Task FinishWorker()
         {
             await f.Tickets.Transaction(async sp =>
             {
@@ -675,12 +685,26 @@ public sealed class CreditReservationSqlTests
                 return true;
             });
         }
+        if (mode != "timeout") await FinishWorker();
         var response = await entry;
         if (mode == "timeout") Assert.Equal("PREVIOUS_SETTLEMENT_TIMEOUT", response.Code);
         Assert.Equal(mode == "completed", response.Succeeded);
         Assert.True((await f.ExecuteManualGate(command, GateDirection.Entry, request, gate)).Replayed);
         Assert.Equal(mode == "completed" ? 1 : 0, command.Calls);
         Assert.Equal(mode == "timeout" ? 0 : 1, await f.UsageCount());
+        if (successor == PaymentState.UnPaid)
+        {
+            if (mode == "timeout")
+            {
+                await FinishWorker();
+                var retry = await f.ExecuteManualGate(command, GateDirection.Entry);
+                Assert.True(retry.Succeeded, retry.Code);
+            }
+            Assert.Equal(1, command.Calls);
+            Assert.Equal(1, await f.UsageCount());
+            Assert.Equal("Active", (await f.Tickets.Pass(queued.Sn)).Status);
+            await AssertUnpaid(f, queued);
+        }
     }
 
     [SqlServerFact]
@@ -934,7 +958,7 @@ public sealed class CreditReservationSqlTests
     }
 
     [SqlServerFact]
-    public async Task AdjacentEntryOnlyRequestsSettlementWhenLastCreditHasAPaidSuccessor()
+    public async Task Adjacent_04_09_ShouldRequestSettlementOnlyWhenLastCreditHasEligibleSuccessor()
     {
         foreach (var scenario in new[] { "monthly", "extra", "last" })
         {
@@ -2054,24 +2078,29 @@ public sealed class CreditReservationSqlTests
             return await service.ExecuteManualAsync(subject, direction, ManualOperator, id, default);
         }
 
-        public async Task Initialize(int startOffsetMinutes = -5, int paidAtOffsetMinutes = 0, string type = "PACK")
+        public async Task Initialize(int startOffsetMinutes = -5, int paidAtOffsetMinutes = 0, string type = "PACK",
+            PaymentState paymentState = PaymentState.Paid, DateTime? orderCreatedAt = null,
+            DateTime? paidAt = null, int remaining = 1)
         {
             Student = await Tickets.AddStudent();
             ownedStudents.Add(Student);
             var plan = await Tickets.AddPlan(type: type);
             Pass = await Tickets.SeedPass(Student, plan, "Active", Now.Date, Now.Date.AddDays(29),
-                remaining: 1, paidAt: Now.AddMinutes(paidAtOffsetMinutes));
+                remaining: remaining, paidAt: paidAt ?? Now.AddMinutes(paidAtOffsetMinutes),
+                orderCreatedAt: orderCreatedAt ?? Now.AddMinutes(paidAtOffsetMinutes), paymentState: paymentState);
             await AddContext(Now.AddMinutes(startOffsetMinutes));
         }
 
-        public async Task InitializeAdmission(string type = "PACK", int startOffsetMinutes = -5)
+        public async Task InitializeAdmission(string type = "PACK", int startOffsetMinutes = -5,
+            PaymentState paymentState = PaymentState.Paid, DateTime? orderCreatedAt = null,
+            DateTime? paidAt = null, int remaining = 1, DateTime? at = null)
         {
             // Keep discovery/policy tests away from any existing development schedule.
-            Tickets.Clock.Value = new(2099, 9, 6, 10, 0, 0, DateTimeKind.Unspecified);
+            Tickets.Clock.Value = at ?? new DateTime(2099, 9, 6, 10, 0, 0, DateTimeKind.Unspecified);
             var settings = Tickets.Provider.GetRequiredService<ClassProcessingSettings>();
             settings.Enabled = true;
             settings.StartDate = Tickets.Clock.Today();
-            await Initialize(startOffsetMinutes, -30, type);
+            await Initialize(startOffsetMinutes, -30, type, paymentState, orderCreatedAt, paidAt, remaining);
         }
 
         public async Task<SqlPassState> SeedExpiredTicketWithQueuedSuccessor(bool previousAttendance)

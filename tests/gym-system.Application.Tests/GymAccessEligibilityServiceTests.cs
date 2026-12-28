@@ -268,7 +268,6 @@ public sealed class GymAccessEligibilityServiceTests
     [Theory]
     [InlineData("expired", "GYM_TICKET_EXPIRED")]
     [InlineData("future", "GYM_TICKET_NOT_ACTIVE")]
-    [InlineData("unpaid", "GYM_NO_USABLE_TICKET")]
     [InlineData("empty-pack", "GYM_TICKET_DEPLETED")]
     [InlineData("unknown-credit", "GYM_TICKET_DATA_INVALID")]
     [InlineData("missing-dates", "GYM_TICKET_DATA_INVALID")]
@@ -279,7 +278,6 @@ public sealed class GymAccessEligibilityServiceTests
         {
             "expired" => Snapshot(end: Today.AddDays(-1)),
             "future" => Snapshot(start: Today.AddDays(1), end: Today.AddDays(30)),
-            "unpaid" => Snapshot(payment: "UnPaid"),
             "empty-pack" => Snapshot("SINGLE", "PACK", null, null, 0),
             "unknown-credit" => Snapshot("SINGLE", "PACK", null, null, null),
             _ => Snapshot(start: null, end: null)
@@ -287,6 +285,50 @@ public sealed class GymAccessEligibilityServiceTests
         var result = await f.Service.CheckEntryAsync("0912345678");
         Assert.False(result.BasicEligibilityPassed);
         Assert.Equal(expected, result.Code);
+    }
+
+    [Theory]
+    [InlineData("Paid")]
+    [InlineData("UnPaid")]
+    public async Task GymAccess_04_01_ShouldAllowActiveMonthly_WhenPaymentStateIsLegal(string payment)
+    {
+        var f = new Fixture();
+        f.Passes.Snapshot = Snapshot(start: Today, end: Today.AddDays(29), payment: payment);
+        var result = await f.Service.CheckEntryAsync("0912345678");
+        Assert.True(result.BasicEligibilityPassed, result.Code);
+        Assert.Equal("PASS-1", result.CurrentTicket?.TicketId);
+        Assert.Equal(payment, result.CurrentTicket?.TicketPaymentState);
+    }
+
+    [Theory]
+    [InlineData("Cancel")]
+    [InlineData("PartialPaid")]
+    [InlineData("")]
+    [InlineData("Unknown")]
+    public async Task GymAccess_04_03_ShouldRejectActiveMonthly_WhenPaymentStateIsInvalid(string payment)
+    {
+        var f = new Fixture();
+        f.Passes.Snapshot = Snapshot(start: Today, end: Today.AddDays(29), payment: payment);
+        var result = await f.Service.CheckEntryAsync("0912345678");
+        Assert.False(result.BasicEligibilityPassed);
+        Assert.Equal("GYM_NO_USABLE_TICKET", result.Code);
+    }
+
+    [Theory]
+    [InlineData("account", "GYM_ACCOUNT_INACTIVE")]
+    [InlineData("role", "GYM_ROLE_NOT_ELIGIBLE")]
+    [InlineData("profile", "GYM_STUDENT_PROFILE_MISSING")]
+    public async Task GymAccess_04_05_ShouldStopBeforeReconciliation_WhenIdentityInvalid(string invalid, string code)
+    {
+        var f = new Fixture();
+        f.Passes.Snapshot = Snapshot(start: Today, end: Today.AddDays(29), payment: "UnPaid");
+        if (invalid == "account") f.Users.User!.Deactivate();
+        if (invalid == "role") f.Roles.Items = [Role(UserRoleCode.Student, false)];
+        if (invalid == "profile") f.Profiles.Profile = null;
+        var result = await f.Service.CheckEntryAsync("0912345678");
+        Assert.False(result.BasicEligibilityPassed);
+        Assert.Equal(code, result.Code);
+        Assert.Equal(0, f.Passes.Reconciliations);
     }
 
     [Fact]

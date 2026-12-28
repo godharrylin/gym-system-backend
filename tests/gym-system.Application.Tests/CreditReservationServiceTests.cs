@@ -98,10 +98,27 @@ public sealed class CreditReservationServiceTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => f.Reserve());
     }
 
+    [Fact]
+    public async Task Reservation_04_08_ShouldReleaseAndFixOnce_WhenUnpaidPackHasOneCredit()
+    {
+        var f = new Fixture();
+        f.Pass = f.Pass with { PaymentState = "UnPaid" };
+        var first = await f.Reserve();
+        Assert.True(first.Created);
+        Assert.Equal(CreditReservationState.Reserved, first.Reservation.State);
+        var released = await f.Service.ReleaseAsync("student", first.Reservation.ReservationSn!.Value,
+            Now.AddMinutes(1), "EXIT", "Left before cutoff.");
+        Assert.Equal(CreditReservationState.Released, released.State);
+        var next = await f.Reserve(key: "return");
+        var fixedHold = await f.Service.FixAsync("student", next.Reservation.ReservationSn!.Value, Now.AddMinutes(2));
+        Assert.Equal(CreditReservationState.Fixed, fixedHold.State);
+        Assert.Single(f.Rows.Values, x => x.HoldsCredit);
+        Assert.False((await f.Reserve(key: "return")).Created);
+    }
+
     [Theory]
     [InlineData("UnActive", "Paid", "PACK", 1)]
     [InlineData("Cancelled", "Paid", "PACK", 1)]
-    [InlineData("Active", "UnPaid", "PACK", 1)]
     [InlineData("Active", "Paid", "M_PASS", 1)]
     [InlineData("Active", "Paid", "PACK", 0)]
     public async Task UnusablePassDoesNotCreateHold(string state, string payment, string type, int credits)
@@ -172,7 +189,7 @@ public sealed class CreditReservationServiceTests
         public Dictionary<long, CreditReservation> Rows { get; } = [];
         public List<string> Calls { get; } = [];
         public CreditPassCapacity Pass { get; set; } = new(20, "student", "Active", "Paid", "PACK", 1,
-            Now.Date, Now.Date, "PACK_10");
+            Now.Date, Now.Date, "PACK_10", Now);
         public bool AttendanceMatches { get; set; } = true;
         public CreditReservationService Service => new(this, this);
         public Task<ReserveCreditResult> Reserve(string key = "key") => Service.ReserveAsync("student", 10, 20, key, Now,
