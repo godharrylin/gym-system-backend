@@ -27,10 +27,14 @@ public sealed record StudentClassAttendance(int AttendanceSn, string UserId, int
 
 public sealed record AdmissionTicket(int PassSn, string PassId, string OwnerId, string PlanCode,
     string Type, string Status, string PaymentState, int? CreditsRemaining,
-    DateTime? StartDate, DateTime? EndDate, DateTime? PaidAt, DateTime? ChangedAt, DateTime? EndedAt, string? EndReason)
+    DateTime? StartDate, DateTime? EndDate, DateTime? OrderCreatedAt, DateTime? ChangedAt, DateTime? EndedAt, string? EndReason)
 {
-    public bool UsableAt(DateTime at) => Status == "Active" && PaymentState == "Paid"
-        && PaidAt is DateTime paid && paid <= at
+    public static bool IsEligiblePaymentState(string? state) => state is "Paid" or "UnPaid";
+
+    public bool HasValidOrder => IsEligiblePaymentState(PaymentState) && OrderCreatedAt.HasValue
+        && Type is "M_PASS" or "PACK";
+
+    public bool UsableAt(DateTime at) => Status == "Active" && HasValidOrder && OrderCreatedAt <= at
         && (Type == "M_PASS" || (Type == "PACK" && CreditsRemaining > 0))
         && (PlanCode == "SINGLE" || (StartDate is not null && EndDate is not null))
         && (StartDate is null || StartDate.Value.Date <= at.Date)
@@ -81,6 +85,6 @@ public interface IClassAttendanceRepository
     Task<ClassGateContext?> GetRequestContextAsync(Guid requestId, string userId, CancellationToken ct);
     Task EnsureJobsAsync(CourseSessionWindow course, DateTime now, CancellationToken ct);
     Task<long?> GetPriorUnsettledAsync(string userId, DateTime classStart, CancellationToken ct);
-    Task<bool> HasPaidSuccessorAsync(string userId, int sourcePassSn, DateTime now, CancellationToken ct);
+    Task<bool> HasEligibleSuccessorAsync(string userId, int sourcePassSn, DateTime now, CancellationToken ct);
     Task<IReadOnlyList<string>> GetCandidatesAsync(int sessionSn, DateOnly day, CancellationToken ct, bool includeGateHistory = true);
 }

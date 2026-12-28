@@ -29,10 +29,15 @@ internal sealed class SqlCreditReservationRepository(ISqlSession session) : ICre
             SELECT p.pass_sn AS PassSn, p.owner_id AS OwnerId, p.valid_status AS ValidStatus,
                    i.order_items_payment_state AS PaymentState, p.ticket_plan_kind_type AS TicketType,
                    p.credits_remaining AS CreditsRemaining, p.valid_sdate AS ValidStartDate,
-                   p.valid_edate AS ValidEndDate, p.ticket_plan_kind_code AS PlanCode
+                   p.valid_edate AS ValidEndDate, p.ticket_plan_kind_code AS PlanCode,
+                   o.orders_create_dt AS OrderCreatedAt
             FROM dbo.sdt_ticket_pass p WITH (UPDLOCK, HOLDLOCK)
-            INNER JOIN dbo.order_items i ON i.order_items_sn = p.order_items_sn
-            WHERE p.pass_sn = @passSn AND p.owner_id = @studentId;
+            INNER JOIN dbo.order_items i ON i.order_items_sn = p.order_items_sn AND i.orders_sn = p.orders_sn
+            INNER JOIN dbo.orders o ON o.orders_sn = p.orders_sn
+            WHERE p.pass_sn = @passSn AND p.owner_id = @studentId
+              AND o.orders_overall_payment_state IN ('Paid', 'UnPaid')
+              AND i.order_items_payment_state IN ('Paid', 'UnPaid')
+              AND o.orders_overall_payment_state = i.order_items_payment_state;
             """, new { studentId, passSn }, ct));
 
     public Task<int?> FindPassSnAsync(long reservationSn, string studentId, CancellationToken ct)

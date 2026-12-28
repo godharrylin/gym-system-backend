@@ -572,7 +572,7 @@ namespace gym_system.Infrastructures
             string operatorId,
             CancellationToken ct)
         {
-            var ownerPasses = GetOwnerPasses(ownerId).ToList();
+            var ownerPasses = GetOwnerPasses(ownerId).Where(x => x.OrderCreatedAt <= updatedAt).ToList();
             var active = ownerPasses
                 .Where(x => x.Pass.ValidStatus == TicketValidStatus.Active)
                 .ToList();
@@ -609,6 +609,13 @@ namespace gym_system.Infrastructures
                         .Where(x => x.Pass.ValidStatus == TicketValidStatus.Active)
                         .ToList();
                 }
+            }
+
+            if (active.Count == 0 && justEndedPassSn is null)
+            {
+                var projectedId = _store.Profiles.FirstOrDefault(x => x.UserId == ownerId)?.CurrentTicket?.TicketId;
+                justEndedPassSn = ownerPasses.FirstOrDefault(x => x.Pass.Id == projectedId
+                    && x.Pass.ValidStatus == TicketValidStatus.Depleted)?.PassSn;
             }
 
             while (active.Count == 0)

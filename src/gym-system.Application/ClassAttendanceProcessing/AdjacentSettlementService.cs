@@ -6,7 +6,7 @@ namespace gym_system.Application.ClassAttendanceProcessing;
 public sealed class AdjacentSettlementService(IClassAttendanceRepository attendance, IClassProcessingRepository work,
     ICreditReservationRepository reservations, IClassSettlementRepository settlement)
 {
-    // Null allows normal ticket reconciliation and reservation to proceed. Only a paid renewal
+    // Null allows normal ticket reconciliation and reservation to proceed. Only an eligible successor
     // can produce a settlement item for the separate transaction outside gate preparation.
     public async Task<ClassPreparation?> CheckAsync(string student, CourseSessionWindow next,
         long priorItem, DateTime now, CancellationToken ct)
@@ -54,7 +54,7 @@ public sealed class AdjacentSettlementService(IClassAttendanceRepository attenda
         var target = rows.SingleOrDefault(x => x.SessionSn == next.SessionSn);
         if (ticket.CreditsRemaining > holds.Length || holds.Any(x => x.State == CreditReservationState.Reserved
             && x.AttendanceSn == target?.AttendanceSn)) return null;
-        if (ticket.CreditsRemaining == 1 && await attendance.HasPaidSuccessorAsync(student, ticket.PassSn, now, ct))
+        if (ticket.CreditsRemaining == 1 && await attendance.HasEligibleSuccessorAsync(student, ticket.PassSn, now, ct))
             return blocked with { SettlementItemSn = priorItem };
         return new(false, "CLASS_NO_USABLE_TICKET", "目前沒有可用堂數或可接續票券。");
     }

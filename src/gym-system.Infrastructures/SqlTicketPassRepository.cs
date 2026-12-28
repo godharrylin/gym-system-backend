@@ -437,6 +437,27 @@ namespace gym_system.Infrastructures
                 }
             }
 
+            // B may have already exhausted the projected pass in a separate transaction.
+            if (activeRows.Count == 0 && justEndedPassSn is null)
+            {
+                const string depletedSql = """
+                    SELECT p.pass_sn
+                    FROM dbo.sdt_profile AS s
+                    INNER JOIN dbo.sdt_ticket_pass AS p
+                        ON p.owner_id = s.usr_id AND p.pass_id = s.sdt_cur_ticket_id
+                    INNER JOIN dbo.order_items AS i
+                        ON i.order_items_sn = p.order_items_sn AND i.orders_sn = p.orders_sn
+                    INNER JOIN dbo.orders AS o ON o.orders_sn = p.orders_sn
+                    WHERE s.usr_id = @ownerId AND p.valid_status = 'Depleted'
+                      AND o.orders_overall_payment_state IN ('Paid', 'UnPaid')
+                      AND i.order_items_payment_state IN ('Paid', 'UnPaid')
+                      AND o.orders_overall_payment_state = i.order_items_payment_state;
+                    """;
+                justEndedPassSn = await _session.Connection.QuerySingleOrDefaultAsync<int?>(
+                    new CommandDefinition(depletedSql, new { ownerId }, transaction: _session.Transaction,
+                        cancellationToken: ct));
+            }
+
             while (activeRows.Count == 0)
             {
                 var next = await FindNextActivatablePassAsync(
@@ -479,13 +500,14 @@ namespace gym_system.Infrastructures
                     AND o.orders_overall_payment_state IN ('Paid', 'UnPaid')
                     AND i.order_items_payment_state IN ('Paid', 'UnPaid')
                     AND o.orders_overall_payment_state = i.order_items_payment_state
+                    AND o.orders_create_dt <= @updatedAt
                 ORDER BY o.orders_create_dt ASC, p.pass_sn ASC;
                 """;
 
             var current = await _session.Connection.QueryFirstOrDefaultAsync<ActivePassRow>(
                 new CommandDefinition(
                     currentSql,
-                    new { ownerId },
+                    new { ownerId, updatedAt },
                     transaction: _session.Transaction,
                     cancellationToken: ct));
 
@@ -510,6 +532,67 @@ namespace gym_system.Infrastructures
                 };
         }
 
+        // Preview treats the fixed last credit as depleted today without changing any ticket.
+        internal static async Task<List<QueuedPassRow>> ReadCandidatesAsync(
+            ISqlSession session, string ownerId, DateTime now, int? justEndedPassSn,
+            bool includeSingle, int? pendingDepletion, CancellationToken ct)
+        {
+            const string nextSql = """
+                SELECT
+                    p.pass_sn,
+                    p.ticket_plan_kind_code,
+                    k.ticket_plan_family_code,
+                    p.renewed_from_pass_sn,
+                    k.ticket_plan_kind_default_expire_days,
+                    o.orders_create_dt,
+                    source.valid_status AS source_valid_status,
+                    source.valid_edate AS source_valid_edate,
+                    source.ended_at AS source_ended_at,
+                    source.end_reason AS source_end_reason
+                FROM dbo.sdt_ticket_pass AS p WITH (UPDLOCK, HOLDLOCK)
+                INNER JOIN dbo.order_items AS i
+                    ON i.order_items_sn = p.order_items_sn
+                    AND i.orders_sn = p.orders_sn
+                INNER JOIN dbo.orders AS o
+                    ON o.orders_sn = p.orders_sn
+                INNER JOIN dbo.ticket_plan_kind AS k
+                    ON k.ticket_plan_kind_code = p.ticket_plan_kind_code
+                LEFT JOIN dbo.sdt_ticket_pass AS source
+                    ON source.pass_sn = p.renewed_from_pass_sn AND source.owner_id = p.owner_id
+                WHERE p.owner_id = @ownerId
+                  AND p.valid_status = 'UnActive'
+                  AND o.orders_create_dt <= @now
+                  AND (p.ticket_plan_kind_type = 'M_PASS'
+                       OR (p.ticket_plan_kind_type = 'PACK' AND p.credits_remaining > 0))
+                  AND o.orders_overall_payment_state IN ('Paid', 'UnPaid')
+                  AND i.order_items_payment_state IN ('Paid', 'UnPaid')
+                  AND o.orders_overall_payment_state = i.order_items_payment_state
+                  AND (@includeSingle = 1 OR p.ticket_plan_kind_code <> 'SINGLE')
+                  AND
+                  (
+                      p.renewed_from_pass_sn IS NULL
+                      OR source.valid_status IN ('Expire', 'Depleted')
+                      OR (source.pass_sn = @pendingDepletion AND source.valid_status = 'Active')
+                  )
+                ORDER BY
+                    CASE
+                        WHEN p.ticket_plan_kind_code = 'SINGLE' THEN 1
+                        ELSE 0
+                    END,
+                    CASE
+                        WHEN @justEndedPassSn IS NOT NULL
+                             AND p.renewed_from_pass_sn = @justEndedPassSn THEN 0
+                        WHEN p.renewed_from_pass_sn IS NOT NULL THEN 1
+                        ELSE 2
+                    END,
+                    o.orders_create_dt ASC,
+                    p.pass_sn ASC;
+                """;
+            return (await session.Connection.QueryAsync<QueuedPassRow>(new CommandDefinition(
+                nextSql, new { ownerId, now, justEndedPassSn, includeSingle, pendingDepletion },
+                transaction: session.Transaction, cancellationToken: ct))).AsList();
+        }
+
         private async Task<QueuedPassActivation?> FindNextActivatablePassAsync(
             string ownerId,
             DateOnly today,
@@ -522,65 +605,8 @@ namespace gym_system.Infrastructures
         {
             while (true)
             {
-                const string nextSql = """
-                    SELECT
-                        p.pass_sn,
-                        p.ticket_plan_kind_code,
-                        k.ticket_plan_family_code,
-                        p.renewed_from_pass_sn,
-                        k.ticket_plan_kind_default_expire_days,
-                        o.orders_create_dt,
-                        source.valid_status AS source_valid_status,
-                        source.valid_edate AS source_valid_edate,
-                        source.ended_at AS source_ended_at,
-                        source.end_reason AS source_end_reason
-                    FROM dbo.sdt_ticket_pass AS p WITH (UPDLOCK, HOLDLOCK)
-                    INNER JOIN dbo.order_items AS i
-                        ON i.order_items_sn = p.order_items_sn
-                        AND i.orders_sn = p.orders_sn
-                    INNER JOIN dbo.orders AS o
-                        ON o.orders_sn = p.orders_sn
-                    INNER JOIN dbo.ticket_plan_kind AS k
-                        ON k.ticket_plan_kind_code = p.ticket_plan_kind_code
-                    LEFT JOIN dbo.sdt_ticket_pass AS source
-                        ON source.pass_sn = p.renewed_from_pass_sn
-                    WHERE p.owner_id = @ownerId
-                      AND p.valid_status = 'UnActive'
-                      AND o.orders_overall_payment_state IN ('Paid', 'UnPaid')
-                      AND i.order_items_payment_state IN ('Paid', 'UnPaid')
-                      AND o.orders_overall_payment_state = i.order_items_payment_state
-                      AND (@includeSingle = 1 OR p.ticket_plan_kind_code <> 'SINGLE')
-                      AND
-                      (
-                          p.renewed_from_pass_sn IS NULL
-                          OR source.valid_status IN ('Expire', 'Depleted')
-                      )
-                    ORDER BY
-                        CASE
-                            WHEN p.ticket_plan_kind_code = 'SINGLE' THEN 1
-                            ELSE 0
-                        END,
-                        CASE
-                            WHEN @justEndedPassSn IS NOT NULL
-                                 AND p.renewed_from_pass_sn = @justEndedPassSn THEN 0
-                            WHEN p.renewed_from_pass_sn IS NOT NULL THEN 1
-                            ELSE 2
-                        END,
-                        o.orders_create_dt ASC,
-                        p.pass_sn ASC;
-                    """;
-
-                var candidates = (await _session.Connection.QueryAsync<QueuedPassRow>(
-                    new CommandDefinition(
-                        nextSql,
-                        new
-                        {
-                            ownerId,
-                            justEndedPassSn,
-                            includeSingle
-                        },
-                        transaction: _session.Transaction,
-                        cancellationToken: ct))).AsList();
+                var candidates = await ReadCandidatesAsync(_session, ownerId, updatedAt,
+                    justEndedPassSn, includeSingle, null, ct);
                 if (candidates.Count == 0)
                 {
                     return null;
@@ -589,32 +615,8 @@ namespace gym_system.Infrastructures
                 foreach (var next in candidates)
                 {
                     var isSingle = IsSingle(next.ticket_plan_kind_code);
-                    var activationDate = today;
-                    if (next.renewed_from_pass_sn is not null)
-                    {
-                        DateTime? sourceEndAt = next.source_end_reason?.Equals(
-                            TicketEndReason.Depleted.ToString(),
-                            StringComparison.OrdinalIgnoreCase) == true
-                                ? next.source_ended_at
-                                : next.source_valid_edate;
-                        if (sourceEndAt is null)
-                        {
-                            throw new InvalidOperationException("續約票缺少來源結束日");
-                        }
-
-                        var sourceEndDate = DateOnly.FromDateTime(sourceEndAt.Value);
-                        var orderCreatedDate = DateOnly.FromDateTime(next.orders_create_dt);
-                        activationDate = TicketActivationSchedule.GetRenewalStartDate(
-                            sourceEndDate,
-                            orderCreatedDate,
-                            next.source_end_reason?.Equals(
-                                TicketEndReason.Depleted.ToString(), StringComparison.OrdinalIgnoreCase) == true
-                                ? TicketEndReason.Depleted : TicketEndReason.Expire);
-                        if (activationDate > today)
-                        {
-                            continue;
-                        }
-                    }
+                    var activationDate = next.ActivationDate(today);
+                    if (activationDate > today) continue;
 
                     DateTime? validStartDate = isSingle
                         ? null
@@ -836,7 +838,7 @@ namespace gym_system.Infrastructures
             public int? credits_remaining { get; init; }
         }
 
-        private sealed class QueuedPassRow
+        internal sealed class QueuedPassRow
         {
             public int pass_sn { get; init; }
             public string ticket_plan_kind_code { get; init; } = string.Empty;
@@ -848,6 +850,26 @@ namespace gym_system.Infrastructures
             public DateTime? source_valid_edate { get; init; }
             public DateTime? source_ended_at { get; init; }
             public string? source_end_reason { get; init; }
+
+            public DateOnly ActivationDate(DateOnly today, int? pendingDepletion = null)
+            {
+                if (renewed_from_pass_sn is null || renewed_from_pass_sn == pendingDepletion)
+                    return today;
+
+                var depleted = string.Equals(source_end_reason, "Depleted", StringComparison.OrdinalIgnoreCase);
+                var ended = (depleted ? source_ended_at : source_valid_edate)
+                    ?? throw new InvalidOperationException("續約票缺少來源結束日");
+                return TicketActivationSchedule.GetRenewalStartDate(DateOnly.FromDateTime(ended),
+                    DateOnly.FromDateTime(orders_create_dt), depleted ? TicketEndReason.Depleted : TicketEndReason.Expire);
+            }
+
+            public bool CanFollow(DateOnly today, int pendingDepletion)
+            {
+                var start = ActivationDate(today, pendingDepletion);
+                return start <= today && (IsSingle(ticket_plan_kind_code)
+                    || (ticket_plan_kind_default_expire_days is int days && days > 0
+                        && TicketActivationSchedule.GetEndDate(start, days) >= today));
+            }
         }
 
         private sealed class ActiveLifecycleRow

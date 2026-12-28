@@ -97,7 +97,8 @@ public sealed class CreditReservationService(ICreditReservationRepository reserv
         var today = DateOnly.FromDateTime(at);
         var single = pass.PlanCode.Equals("SINGLE", StringComparison.OrdinalIgnoreCase);
         if (!pass.ValidStatus.Equals("Active", StringComparison.Ordinal)
-            || !pass.PaymentState.Equals("Paid", StringComparison.Ordinal)
+            || !AdmissionTicket.IsEligiblePaymentState(pass.PaymentState)
+            || pass.OrderCreatedAt is null || pass.OrderCreatedAt > at
             || !pass.TicketType.Equals("PACK", StringComparison.Ordinal)
             || (!single && (pass.ValidStartDate is null || pass.ValidEndDate is null))
             || (pass.ValidStartDate is DateTime start && DateOnly.FromDateTime(start) > today)

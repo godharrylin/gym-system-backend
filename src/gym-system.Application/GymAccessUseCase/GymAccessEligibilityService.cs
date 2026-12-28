@@ -1,5 +1,6 @@
 using gym_system.Application.TicketsUseCase.Queries;
 using gym_system.Application.TicketsUseCase.Services;
+using gym_system.Domain.ClassAttendanceProcessing;
 using gym_system.Domain.Entities.Members;
 using gym_system.Domain.Entities.Users;
 using gym_system.Domain.Enums;
@@ -190,7 +191,7 @@ public sealed class GymAccessEligibilityService(
     private static (string Code, string Message)? ValidateTicket(CurrentTicketSnapshot ticket, DateOnly today)
     {
         if (!ticket.TicketValidState.Equals("Active", StringComparison.OrdinalIgnoreCase)
-            || !ticket.TicketPaymentState.Equals("Paid", StringComparison.OrdinalIgnoreCase))
+            || !AdmissionTicket.IsEligiblePaymentState(ticket.TicketPaymentState))
             return ("GYM_NO_USABLE_TICKET", "目前沒有可使用的已付款票券");
         if (ticket.TicketStartDate > today)
             return ("GYM_TICKET_NOT_ACTIVE", "票券尚未到啟用日期");

@@ -16,4 +16,4 @@ public interface ICreditReservationRepository
 
 public sealed record CreditPassCapacity(
     int PassSn, string OwnerId, string ValidStatus, string PaymentState, string TicketType,
-    int CreditsRemaining, DateTime? ValidStartDate, DateTime? ValidEndDate, string PlanCode);
+    int CreditsRemaining, DateTime? ValidStartDate, DateTime? ValidEndDate, string PlanCode, DateTime? OrderCreatedAt);

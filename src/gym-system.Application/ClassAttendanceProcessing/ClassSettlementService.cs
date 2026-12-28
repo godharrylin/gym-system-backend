@@ -62,9 +62,8 @@ public sealed class ClassSettlementService(IClassAttendanceRepository attendance
         if (!row.ConfirmedEligible || row.PassId is null || course.Cancelled)
             return await Review(row, "SETTLEMENT_ATTENDANCE_REVIEW", "出席狀態不符合正式結算條件。", now, ct);
         var ticket = await attendance.FindTicketAsync(item.UserId, row.PassId, ct);
-        if (ticket is null || ticket.PaymentState != "Paid" || ticket.PaidAt is null
-            || ticket.PaidAt > course.CutoffAt || ticket.Type is not ("PACK" or "M_PASS"))
-            return await Review(row, "SETTLEMENT_TICKET_CONFLICT", "固定票券、付款或類型不完整，不改扣其他票券。", now, ct);
+        if (ticket is null || !ticket.HasValidOrder || ticket.OrderCreatedAt > course.CutoffAt)
+            return await Review(row, "SETTLEMENT_TICKET_CONFLICT", "固定票券、訂單成立時間或票種不符，不改扣其他票券。", now, ct);
         if (ticket.Type == "M_PASS")
         {
             if (!ticket.UsableAt(course.CutoffAt) || usage.Count != 0

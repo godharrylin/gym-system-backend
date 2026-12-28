@@ -129,10 +129,14 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
                 p.ticket_plan_kind_code AS PlanCode,p.ticket_plan_kind_type AS Type,
                 p.valid_status AS Status,i.order_items_payment_state AS PaymentState,
                 p.credits_remaining AS CreditsRemaining,p.valid_sdate AS StartDate,p.valid_edate AS EndDate,
-                i.order_items_paid_at AS PaidAt,p.update_dt AS ChangedAt,p.ended_at AS EndedAt,p.end_reason AS EndReason
+                o.orders_create_dt AS OrderCreatedAt,p.update_dt AS ChangedAt,p.ended_at AS EndedAt,p.end_reason AS EndReason
             FROM dbo.sdt_ticket_pass p WITH (UPDLOCK,HOLDLOCK)
-            INNER JOIN dbo.order_items i ON i.order_items_sn=p.order_items_sn
-            WHERE p.owner_id=@userId AND p.pass_id=@passId;
+            INNER JOIN dbo.order_items i ON i.order_items_sn=p.order_items_sn AND i.orders_sn=p.orders_sn
+            INNER JOIN dbo.orders o ON o.orders_sn=p.orders_sn
+            WHERE p.owner_id=@userId AND p.pass_id=@passId
+              AND o.orders_overall_payment_state IN ('Paid', 'UnPaid')
+              AND i.order_items_payment_state IN ('Paid', 'UnPaid')
+              AND o.orders_overall_payment_state = i.order_items_payment_state;
             """, new { userId, passId }, ct));
 
     public async Task<IReadOnlyList<ClassGateEvent>> GetEventsAsync(string userId, DateOnly day, CancellationToken ct)
@@ -193,10 +197,12 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
         }
         var count = await sql.Connection.ExecuteAsync(Command("""
             UPDATE r SET attendance_sn=@AttendanceSn,reservation_sn=@ReservationSn,admission_kind=@Kind,
+                ticket_pass_id=a.sdt_att_record_ticket_id,
                 created_pending=@CreatedPending,created_reservation=@CreatedReservation
             FROM dbo.device_record r INNER JOIN dbo.sdt_att_record a ON a.sdt_att_record_sn=@AttendanceSn
             WHERE r.request_id=@requestId AND r.usr_id=@userId AND a.user_id=@userId
-                AND r.outcome='Requested' AND r.attendance_sn IS NULL;
+                AND r.direction=1 AND r.outcome='Requested' AND r.attendance_sn IS NULL
+                AND r.ticket_pass_id IS NULL AND a.sdt_att_record_ticket_id IS NOT NULL;
             """, new { requestId, userId, context.AttendanceSn, context.ReservationSn,
                 context.Kind, context.CreatedPending, context.CreatedReservation }, ct));
         if (count != 1) throw new InvalidOperationException("Gate request could not be bound to attendance.");
@@ -258,19 +264,14 @@ internal sealed class SqlClassAttendanceRepository(ISqlSession sql, IScheduleSes
                               WHERE cls_scdle_arnge_sn=@SessionSn AND phase=p.phase);
             """, new { course.SessionSn, course.StartAt, course.EndAt, course.InstructorId, now }, ct));
 
-    public Task<bool> HasPaidSuccessorAsync(string userId, int sourcePassSn, DateTime now, CancellationToken ct)
-        => sql.Connection.ExecuteScalarAsync<bool>(Command("""
-            SELECT CAST(CASE WHEN EXISTS (
-                SELECT 1 FROM dbo.sdt_ticket_pass p WITH (UPDLOCK,HOLDLOCK)
-                JOIN dbo.order_items i ON i.order_items_sn=p.order_items_sn
-                LEFT JOIN dbo.sdt_ticket_pass source ON source.pass_sn=p.renewed_from_pass_sn
-                WHERE p.owner_id=@userId AND p.valid_status='UnActive'
-                  AND i.order_items_payment_state='Paid' AND i.order_items_paid_at<=@now
-                  AND (p.renewed_from_pass_sn IS NULL OR p.renewed_from_pass_sn=@sourcePassSn
-                       OR (source.owner_id=@userId AND source.valid_status IN ('Expire','Depleted')))
-                  AND (p.ticket_plan_kind_type='M_PASS' OR (p.ticket_plan_kind_type='PACK' AND p.credits_remaining>0))
-            ) THEN 1 ELSE 0 END AS bit);
-            """, new { userId, sourcePassSn, now }, ct));
+    public async Task<bool> HasEligibleSuccessorAsync(string userId, int sourcePassSn, DateTime now, CancellationToken ct)
+    {
+        if (sql.Transaction is null) throw new InvalidOperationException("Attendance operations require a caller transaction.");
+        var candidates = await SqlTicketPassRepository.ReadCandidatesAsync(sql, userId, now,
+            sourcePassSn, includeSingle: true, pendingDepletion: sourcePassSn, ct);
+        var today = DateOnly.FromDateTime(now);
+        return candidates.Any(x => x.CanFollow(today, sourcePassSn));
+    }
 
     public async Task<long?> GetPriorUnsettledAsync(string userId, DateTime classStart, CancellationToken ct)
     {

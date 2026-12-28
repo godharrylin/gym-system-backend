@@ -91,11 +91,10 @@ public sealed class AttendanceConfirmationService(IClassAttendanceRepository att
 
         var snapshot = await currentTickets.ReconcileAsync(item.UserId, now, "SYSTEM", ct);
         var ticket = snapshot is null ? null : await attendance.FindTicketAsync(item.UserId, snapshot.TicketId, ct);
-        if (snapshot is not null && (ticket is null || ticket.PaidAt is null
-            || ticket.PaymentState != "Paid" || ticket.Type is not ("PACK" or "M_PASS")))
-            return await Review(row, "TICKET_DATA_INCONSISTENT", "目前票券的付款或類型資料不完整，不能視為學生無票。", now, ct);
-        if (ticket is { PaidAt: DateTime paid } && paid > course.CutoffAt)
-            return await Review(row, "TICKET_PAID_AFTER_CUTOFF", "補跑時的票券在截止後才付款，不能回填過去資格。", now, ct);
+        if (snapshot is not null && ticket?.HasValidOrder != true)
+            return await Review(row, "TICKET_DATA_INCONSISTENT", "目前票券的訂單、付款狀態或票種資料不完整，不能視為學生無票。", now, ct);
+        if (ticket?.OrderCreatedAt > course.CutoffAt)
+            return await Review(row, "TICKET_CREATED_AFTER_CUTOFF", "補跑時的票券在截止後才成立，不能回填過去資格。", now, ct);
         if (row is null)
             row = await attendance.InsertAttendanceAsync(new(0, item.UserId, course.SessionSn, "Pending", null,
                 ticket?.PassId, now, now, Remark: "系統依原截止歷史辨識留館／續堂。"), ct);
