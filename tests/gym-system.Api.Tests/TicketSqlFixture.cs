@@ -194,10 +194,27 @@ internal sealed class TicketSqlFixture : IAsyncDisposable
         return Assert.IsAssignableFrom<System.Data.IDbTransaction>(type.GetProperty("Transaction")!.GetValue(session));
     }
 
+    private string? _cartAdmin;
+
+    private string CreateCartAdmin()
+    {
+        using var db = Open();
+        var id = db.QuerySingle<string>("""
+            INSERT dbo.users (usr_name,usr_phone,usr_pwd,usr_active)
+            OUTPUT inserted.usr_id VALUES (@Marker,@phone,'test-only',1);
+            """, new { Marker, phone = NewPhone() });
+        TrackUser(id);
+        Assert.Equal(1, db.Execute("""
+            INSERT dbo.user_role (usr_id,bmc_role_id,user_role_is_active,user_role_cdt)
+            SELECT @id,bmc_role_id,1,@now FROM dbo.bmc_role WHERE bmc_role_code='Admin';
+            """, new { id, now = Clock.Now() }));
+        return id;
+    }
+
     public CreateOrderCommand Cart(string user, string plan, PaymentState state = PaymentState.UnPaid, int quantity = 1) =>
         new()
         {
-            BuyerId = user, PaymentStatus = state, OperatorId = Marker, PaymentMethod = "Cash",
+            BuyerId = user, PaymentStatus = state, OperatorId = _cartAdmin ??= CreateCartAdmin(), PaymentMethod = "Cash",
             TicketPurchase = new() { TicketPlanKindCode = plan, BeneficiaryStudentIds = [user], Quantity = quantity }
         };
 

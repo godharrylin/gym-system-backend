@@ -1,5 +1,7 @@
 using gym_system.Api.Contracts.TicketPlans;
 using gym_system.Application.TicketPlansUseCase.Queries;
+using gym_system.Application.Common;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace gym_system.Api.Controllers
@@ -16,11 +18,17 @@ namespace gym_system.Api.Controllers
         }
 
         [HttpGet("purchasable")]
+        [Authorize(Roles = "Admin")]
         public async Task<ActionResult<GetTicketPlansResponse>> GetPurchasableTicketPlansAsync(
             [FromRoute] string studentId,
             CancellationToken ct)
         {
-            var result = await _handler.Handle(studentId, ct);
+            IReadOnlyList<TicketPlanResult> result;
+            try
+            {
+                result = await _handler.Handle(studentId, User.FindFirst("sub")?.Value ?? string.Empty, ct);
+            }
+            catch (ForbiddenException) { return Forbid(); }
 
             var response = new GetTicketPlansResponse
             {

@@ -54,6 +54,8 @@ namespace gym_system.Application.OrdersUseCase.Services
             TicketPurchaseRequest request,
             CancellationToken ct = default)
         {
+            ArgumentException.ThrowIfNullOrWhiteSpace(request.OperatorId);
+            var operatorId = request.OperatorId.Trim();
             var beneficiaryIds = ValidateAndNormalize(request);
             var buyer = await _userRepository.FindUserByIdAsync(request.BuyerId.Trim(), ct)
                 ?? throw new KeyNotFoundException("學生不存在");
@@ -160,9 +162,6 @@ namespace gym_system.Application.OrdersUseCase.Services
             var actualAmountPerPerson = actualUnitPrice * request.Quantity;
             var orderTotalAmount = totalAmountPerPerson * beneficiaryIds.Count;
             var orderActualAmount = actualAmountPerPerson * beneficiaryIds.Count;
-            var operatorId = string.IsNullOrWhiteSpace(request.OperatorId)
-                ? "ADMIN_PLACEHOLDER"
-                : request.OperatorId.Trim();
             var orderClientId = $"ORD-{Guid.NewGuid():N}";
             var order = Order.Create(
                 id: orderClientId,
@@ -329,7 +328,7 @@ namespace gym_system.Application.OrdersUseCase.Services
         public int Quantity { get; init; } = 1;
         public PaymentState PaymentStatus { get; init; }
         public string? PaymentMethod { get; init; }
-        public string OperatorId { get; init; } = "ADMIN_PLACEHOLDER";
+        public required string OperatorId { get; init; }
         public TicketPlanEligibilityContextKind EligibilityContextKind { get; init; } =
             TicketPlanEligibilityContextKind.ExistingMember;
     }

@@ -8,7 +8,7 @@ namespace gym_system.Application.OrdersUseCase.Commands.CreateOrder
         public PaymentState PaymentStatus { get; init; }
         public string? PaymentMethod { get; init; }
         public TicketPurchaseOrderInput TicketPurchase { get; init; } = new();
-        public string OperatorId { get; init; } = "ADMIN_PLACEHOLDER";
+        public required string OperatorId { get; init; }
     }
 
     public sealed class TicketPurchaseOrderInput

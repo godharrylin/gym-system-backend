@@ -83,6 +83,7 @@ namespace gym_system.Api.Controllers
         }
 
         [HttpPost]
+        [Authorize(Roles = "Admin")]
         public async Task<ActionResult<CreateOrderResponse>> CreateAsync(
             [FromBody] CreateOrderRequest request,
             CancellationToken ct)
@@ -100,7 +101,7 @@ namespace gym_system.Api.Controllers
                         BeneficiaryStudentIds = request.TicketPurchase.BeneficiaryStudentIds,
                         Quantity = request.TicketPurchase.Quantity
                     },
-                    OperatorId = "ADMIN_PLACEHOLDER"
+                    OperatorId = User.FindFirst("sub")?.Value ?? string.Empty
                 };
 
                 var result = await _handler.Handle(command, ct);
@@ -112,6 +113,7 @@ namespace gym_system.Api.Controllers
                     OrderId = result.OrderId
                 });
             }
+            catch (ForbiddenException) { return Forbid(); }
             catch (KeyNotFoundException ex)
             {
                 return NotFound(Fail("TICKET_PLAN_NOT_AVAILABLE", ex.Message));

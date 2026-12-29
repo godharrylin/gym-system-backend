@@ -25,6 +25,9 @@ namespace gym_system.Api.Controllers
         {
             try
             {
+                var operatorId = User.FindFirst("sub")?.Value;
+                if (string.IsNullOrWhiteSpace(operatorId)) return Forbid();
+
                 var command = new RegisterMembersCommand
                 {
                     Members = request.Members.Select(x => new MemberRegisterInput
@@ -40,7 +43,7 @@ namespace gym_system.Api.Controllers
                             Quantity = request.TicketPurchase.Quantity,
                             PaymentStatus = ParsePaymentState(request.TicketPurchase.PaymentStatus)
                         },
-                    OperatorId = "ADMIN_PLACEHOLDER"
+                    OperatorId = operatorId
                 };
 
                 var result = await _registerMemberHandler.Handle(command, ct);

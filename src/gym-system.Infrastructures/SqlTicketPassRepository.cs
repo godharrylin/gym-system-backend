@@ -785,7 +785,7 @@ namespace gym_system.Infrastructures
                     @EndReason,
                     @CreditsTotal,
                     @CreditsRemaining,
-                    @CreatePn
+                    (SELECT orders_create_pn FROM dbo.orders WHERE orders_sn = @OrderSn)
                 );
                 """;
 
@@ -810,8 +810,7 @@ namespace gym_system.Infrastructures
                             pass.EndedAt,
                             EndReason = pass.EndReason?.ToString(),
                             CreditsTotal = isPack ? pass.CreditsTotal : (int?)null,
-                            CreditsRemaining = isPack ? pass.CreditsRemaining : (int?)null,
-                            CreatePn = "ADMIN_PLACEHOLDER"
+                            CreditsRemaining = isPack ? pass.CreditsRemaining : (int?)null
                         },
                         transaction: _session.Transaction,
                         cancellationToken: ct));

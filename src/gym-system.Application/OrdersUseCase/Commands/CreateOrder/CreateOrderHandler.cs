@@ -1,3 +1,4 @@
+using gym_system.Application.Common.Authorization;
 using gym_system.Application.OrdersUseCase.Services;
 using gym_system.Domain.Repositories;
 
@@ -6,12 +7,18 @@ namespace gym_system.Application.OrdersUseCase.Commands.CreateOrder
     public sealed class CreateOrderHandler
     {
         private readonly TicketPurchaseService _ticketPurchaseService;
+        private readonly IUserPermissionService _permissions;
+        private readonly IUserRepository _users;
         private readonly IUnitOfWork _unitOfWork;
 
         public CreateOrderHandler(
             TicketPurchaseService ticketPurchaseService,
-            IUnitOfWork unitOfWork)
+            IUnitOfWork unitOfWork,
+            IUserPermissionService permissions,
+            IUserRepository users)
         {
+            _permissions = permissions;
+            _users = users;
             _ticketPurchaseService = ticketPurchaseService;
             _unitOfWork = unitOfWork;
         }
@@ -20,6 +27,7 @@ namespace gym_system.Application.OrdersUseCase.Commands.CreateOrder
             CreateOrderCommand command,
             CancellationToken ct = default)
         {
+            await ActiveAdminAuthorization.EnsureAsync(command.OperatorId, _permissions, _users, ct);
             await _unitOfWork.BeginAsync(ct);
             try
             {

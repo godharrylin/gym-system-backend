@@ -49,7 +49,7 @@ internal sealed class CancellationHost(FixedTaipeiClock clock, bool memory = fal
         });
     }
 
-    public HttpClient Client(string? actor)
+    public HttpClient Client(string? actor, string? role = null, string tokenType = "access")
     {
         Server.PreserveExecutionContext = true;
         var client = CreateClient(new WebApplicationFactoryClientOptions
@@ -57,10 +57,13 @@ internal sealed class CancellationHost(FixedTaipeiClock clock, bool memory = fal
             BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false
         });
         client.Timeout = TimeSpan.FromSeconds(25);
-        if (actor != null)
+        if (actor != null || role != null)
         {
+            var claims = new List<Claim> { new("token_type", tokenType) };
+            if (actor != null) claims.Add(new("sub", actor));
+            if (role != null) claims.Add(new("role", role));
             var jwt = new JwtSecurityToken("cancel-tests", "cancel-tests",
-                [new Claim("sub", actor), new Claim("token_type", "access")],
+                claims,
                 expires: DateTime.UtcNow.AddMinutes(5),
                 signingCredentials: new SigningCredentials(key, SecurityAlgorithms.HmacSha256));
             client.DefaultRequestHeaders.Authorization = new("Bearer", new JwtSecurityTokenHandler().WriteToken(jwt));

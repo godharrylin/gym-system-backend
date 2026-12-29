@@ -13,7 +13,7 @@ using Xunit;
 
 namespace gym_system.Application.Tests
 {
-    public sealed class RegisterMemberHandlerTests
+    public sealed partial class RegisterMemberHandlerTests
     {
         [Fact]
         public async Task Handle_ShouldThrow_WhenMembersIsEmpty()
