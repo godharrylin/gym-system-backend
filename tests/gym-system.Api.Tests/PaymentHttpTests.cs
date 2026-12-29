@@ -224,7 +224,10 @@ public sealed class PaymentHttpTests
         finally
         {
             if (defect == "nullBuyer")
-                await db.ExecuteAsync("UPDATE dbo.orders SET orders_buyer_id=@user WHERE orders_sn=@OrderSn AND orders_create_pn=@Marker", keys);
+                Assert.Equal(1, await db.ExecuteAsync("""
+                    UPDATE dbo.orders SET orders_buyer_id=@user
+                    WHERE orders_sn=@OrderSn AND orders_buyer_id IS NULL AND orders_buyer_name=@Marker
+                    """, keys));
             if (defect == "owner")
                 await db.ExecuteAsync("UPDATE dbo.sdt_ticket_pass SET owner_id=@user WHERE pass_sn=@PassSn AND owner_id=@actor", keys);
         }

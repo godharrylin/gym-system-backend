@@ -41,7 +41,14 @@ namespace gym_system.Infrastructures
         public Task<OrderBuyer?> FindBuyerAsync(string orderId, CancellationToken ct) =>
             _session.Connection.QuerySingleOrDefaultAsync<OrderBuyer>(new CommandDefinition(
                 "SELECT orders_buyer_id AS BuyerId FROM dbo.orders WHERE orders_id = @orderId",
-                new { orderId }, _session.Transaction, cancellationToken: ct));
+                new
+                {
+                    orderId = new DbString
+                    {
+                        Value = orderId, IsAnsi = true, IsFixedLength = false,
+                        Length = Math.Max(23, orderId.Length)
+                    }
+                }, _session.Transaction, cancellationToken: ct));
 
         public Task<OrderHeader?> LockOrderAsync(string orderId, CancellationToken ct) =>
             _session.Connection.QuerySingleOrDefaultAsync<OrderHeader>(new CommandDefinition("""
@@ -49,7 +56,14 @@ namespace gym_system.Infrastructures
                        orders_overall_payment_state AS PaymentState, orders_actual_amount AS ActualAmount
                 FROM dbo.orders WITH (UPDLOCK, HOLDLOCK)
                 WHERE orders_id = @orderId
-                """, new { orderId }, _session.Transaction, cancellationToken: ct));
+                """, new
+                {
+                    orderId = new DbString
+                    {
+                        Value = orderId, IsAnsi = true, IsFixedLength = false,
+                        Length = Math.Max(23, orderId.Length)
+                    }
+                }, _session.Transaction, cancellationToken: ct));
 
         public async Task<IReadOnlyList<OrderLine>> LockItemsAsync(int orderSn, CancellationToken ct) =>
             (await _session.Connection.QueryAsync<OrderLine>(new CommandDefinition("""
