@@ -192,7 +192,7 @@ public sealed class GymAccessEligibilityService(
     {
         if (!ticket.TicketValidState.Equals("Active", StringComparison.OrdinalIgnoreCase)
             || !AdmissionTicket.IsEligiblePaymentState(ticket.TicketPaymentState))
-            return ("GYM_NO_USABLE_TICKET", "目前沒有可使用的已付款票券");
+            return ("GYM_NO_USABLE_TICKET", "目前沒有可用票券。");
         if (ticket.TicketStartDate > today)
             return ("GYM_TICKET_NOT_ACTIVE", "票券尚未到啟用日期");
         if (ticket.TicketExpireDate < today)
@@ -213,12 +213,12 @@ public sealed class GymAccessEligibilityService(
     private static (string Code, string Message) DescribeUnavailable(StudentTicketPassResult? latest) =>
         latest?.ValidStatus.ToUpperInvariant() switch
         {
-            null => ("GYM_NO_TICKET", "目前沒有可使用的已付款票券"),
+            null => ("GYM_NO_TICKET", "目前沒有可用票券。"),
             "EXPIRE" => ("GYM_TICKET_EXPIRED", "該會員票券已過期"),
             "CANCELLED" => ("GYM_TICKET_CANCELLED", "票券已取消，目前沒有可用票券"),
             "DEPLETED" => ("GYM_TICKET_DEPLETED", "票券堂數已用完"),
             "UNACTIVE" => ("GYM_TICKET_NOT_ACTIVE", "票券尚未符合啟用條件"),
-            _ => ("GYM_NO_USABLE_TICKET", "目前沒有可使用的已付款票券")
+            _ => ("GYM_NO_USABLE_TICKET", "目前沒有可用票券。")
         };
 
     private GymAccessEligibilityResult Reject(string code, string message, DateTime now,

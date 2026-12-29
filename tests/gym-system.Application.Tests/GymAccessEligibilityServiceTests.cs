@@ -227,6 +227,41 @@ public sealed class GymAccessEligibilityServiceTests
     }
 
     [Fact]
+    public async Task GymAccess_08_21_ShouldReportNoUsableTicket_WhenPaymentIsInvalid()
+    {
+        var f = new Fixture();
+        f.Passes.Snapshot = Snapshot(start: Today, end: Today.AddDays(29), payment: "PartialPaid");
+        var result = await f.Service.CheckEntryAsync("0912345678");
+        Assert.False(result.BasicEligibilityPassed);
+        Assert.Equal("GYM_NO_USABLE_TICKET", result.Code);
+        Assert.Equal("目前沒有可用票券。", result.Message);
+    }
+
+    [Fact]
+    public async Task GymAccess_08_21_ShouldReportNoTicket_WhenHistoryIsEmpty()
+    {
+        var f = new Fixture();
+        f.Passes.Snapshot = null;
+        f.History.Items = [];
+        var result = await f.Service.CheckEntryAsync("0912345678");
+        Assert.False(result.BasicEligibilityPassed);
+        Assert.Equal("GYM_NO_TICKET", result.Code);
+        Assert.Equal("目前沒有可用票券。", result.Message);
+    }
+
+    [Fact]
+    public async Task GymAccess_08_21_ShouldReportNoUsableTicket_WhenHistoryStatusIsUnknown()
+    {
+        var f = new Fixture();
+        f.Passes.Snapshot = null;
+        f.History.Items = [History("Unknown")];
+        var result = await f.Service.CheckEntryAsync("0912345678");
+        Assert.False(result.BasicEligibilityPassed);
+        Assert.Equal("GYM_NO_USABLE_TICKET", result.Code);
+        Assert.Equal("目前沒有可用票券。", result.Message);
+    }
+
+    [Fact]
     public async Task SnapshotAlone_ShouldNotGrantEntry_WhenNoAuthoritativeTicketExists()
     {
         var f = new Fixture();
