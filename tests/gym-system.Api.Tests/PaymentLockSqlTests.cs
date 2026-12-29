@@ -164,16 +164,18 @@ public sealed class PaymentLockSqlTests
         Assert.Single(await f.Issuance(user));
     }
 
-    private sealed record Command(string Sql, string Table, SqlTransaction? Transaction, Guid Connection, string[] Values);
+    internal sealed record Command(string Sql, string Table, SqlTransaction? Transaction, Guid Connection, string[] Values);
 
     // Capture only the payment async flow, without recording connection strings or parameter values in logs.
-    private sealed class PaymentTrace : IObserver<DiagnosticListener>,
+    internal sealed class PaymentTrace : IObserver<DiagnosticListener>,
         IObserver<KeyValuePair<string, object?>>, IDisposable
     {
         private readonly AsyncLocal<bool> _active = new();
         private readonly List<IDisposable> _subscriptions = [];
         public TaskCompletionSource OwnerAttempt { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public List<Command> Commands { get; } = [];
+
+        public Action<SqlCommand, string>? OnCommand { get; init; }
 
         public PaymentTrace()
         {
@@ -193,6 +195,7 @@ public sealed class PaymentLockSqlTests
                 return;
             var sql = Regex.Replace(cmd.CommandText.ToLowerInvariant().Replace("[", "").Replace("]", ""), @"\s+", " ").Trim();
             var table = Regex.Match(sql, @"\bfrom (?:dbo\.)?(\w+)").Groups[1].Value;
+            OnCommand?.Invoke(cmd, sql);
             if (table == "sdt_profile" && sql.Contains("updlock")) OwnerAttempt.TrySetResult();
             Commands.Add(new Command(sql, table, cmd.Transaction, cmd.Connection!.ClientConnectionId,
                 cmd.Parameters.Cast<SqlParameter>().Select(x => x.Value).OfType<string>().ToArray()));

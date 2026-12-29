@@ -37,7 +37,7 @@ public sealed class PaymentMemoryTests
         return services.BuildServiceProvider();
     }
 
-    private static async Task<(Order Order, string Actor)> Seed(IServiceProvider sp, int count = 1)
+    internal static async Task<(Order Order, string Actor)> Seed(IServiceProvider sp, int count = 1, ICollection<TicketPass>? issued = null)
     {
         var now = sp.GetRequiredService<IClock>().Now().AddDays(-2);
         var users = sp.GetRequiredService<IUserRepository>();
@@ -58,6 +58,8 @@ public sealed class PaymentMemoryTests
             order.AddItem(item);
             passes.Add(TicketPass.IssueQueued($"P{n}", user, order.Id, item.Id, plan, PaymentState.UnPaid, now));
         }
+        if (issued != null)
+            foreach (var pass in passes) issued.Add(pass);
         passes[^1].Activate(DateOnly.FromDateTime(now));
         var saved = await sp.GetRequiredService<IOrderRepository>().AddAsync(order, default);
         await sp.GetRequiredService<ITicketPassRepository>().AddRangeAsync(passes, saved, default);

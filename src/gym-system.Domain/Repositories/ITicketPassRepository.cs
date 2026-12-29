@@ -26,6 +26,9 @@ namespace gym_system.Domain.Repositories
             string operatorId,
             CancellationToken ct);
 
+        Task<CurrentTicketSnapshot?> ReconcileLockedAsync(string ownerId, DateOnly today,
+            DateTime updatedAt, string operatorId, CancellationToken ct) => throw new NotSupportedException();
+
         Task<CurrentTicketSnapshot?> ReconcileCurrentAsync(
             string ownerId,
             DateOnly today,

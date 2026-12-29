@@ -68,6 +68,22 @@ namespace gym_system.Domain.Entities.Orders
         public string? UpdatedBy { get; private set; }
         public DateTime? UpdatedAt { get; private set; }
 
+        public Order CopyForCancellation()
+        {
+            var copy = new Order(Id, BuyerId, BuyerName, TotalAmount, ActualAmount, PaymentState, OperatorId, BuyAt);
+            foreach (var item in Items) copy.AddItem(item.CopyForCancellation());
+            return copy;
+        }
+
+        public void CancelUnpaid(DateTime at, string operatorId)
+        {
+            if (PaymentState != OrderOverallPaymentState.UnPaid)
+                throw new InvalidOperationException("僅未付款訂單可取消");
+            PaymentState = OrderOverallPaymentState.Cancel;
+            UpdatedAt = at;
+            UpdatedBy = operatorId;
+        }
+
         public void MarkPaid(DateTime paidAt, string operatorId)
         {
             MarkPaid();

@@ -103,6 +103,20 @@ namespace gym_system.Domain.Entities.Orders
         public string? UpdatedBy { get; private set; }
         public DateTime? UpdatedAt { get; private set; }
 
+        public OrderItem CopyForCancellation()
+        {
+            return (OrderItem)MemberwiseClone();
+        }
+
+        public void CancelUnpaid(DateTime at, string operatorId)
+        {
+            if (PaymentState != OrderItemPaymentState.UnPaid || PaidAt != null)
+                throw new InvalidOperationException("僅未付款明細可取消");
+            PaymentState = OrderItemPaymentState.Cancel;
+            UpdatedAt = at;
+            UpdatedBy = operatorId;
+        }
+
         public void MarkPaid(DateTime paidAt, string operatorId)
         {
             MarkPaid(paidAt);

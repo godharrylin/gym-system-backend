@@ -225,6 +225,17 @@ namespace gym_system.Infrastructures
                 return null;
             }
 
+            const string paidSql = """
+                SELECT COUNT(*) FROM dbo.sdt_ticket_pass p
+                INNER JOIN dbo.order_items i ON i.order_items_sn=p.order_items_sn AND i.orders_sn=p.orders_sn
+                INNER JOIN dbo.orders o ON o.orders_sn=p.orders_sn
+                WHERE p.pass_sn=@sn AND p.owner_id=@ownerId AND o.orders_buyer_id=@ownerId
+                  AND o.orders_overall_payment_state='Paid' AND i.order_items_payment_state='Paid'
+                """;
+            if (await _session.Connection.ExecuteScalarAsync<int>(new CommandDefinition(paidSql,
+                new { sn = row.pass_sn, ownerId }, _session.Transaction, cancellationToken: ct)) != 1)
+                throw new InvalidOperationException("僅已付款續約票可單張取消");
+
             if (row.renewed_from_pass_sn is null)
             {
                 throw new InvalidOperationException("只有續約票可以取消");
@@ -294,7 +305,16 @@ namespace gym_system.Infrastructures
             CancellationToken ct)
         {
             await LockOwnerAsync(ownerId, ct);
+            return await ReconcileCoreAsync(ownerId, today, updatedAt, operatorId, false, ct);
+        }
 
+        public Task<CurrentTicketSnapshot?> ReconcileLockedAsync(string ownerId, DateOnly today,
+            DateTime updatedAt, string operatorId, CancellationToken ct) =>
+            ReconcileCoreAsync(ownerId, today, updatedAt, operatorId, true, ct);
+
+        private async Task<CurrentTicketSnapshot?> ReconcileCoreAsync(string ownerId, DateOnly today,
+            DateTime updatedAt, string operatorId, bool alreadyLocked, CancellationToken ct)
+        {
             var todayDate = today.ToDateTime(TimeOnly.MinValue);
             const string activeSql = """
                 SELECT
@@ -401,7 +421,7 @@ namespace gym_system.Infrastructures
                         updatedAt,
                         operatorId,
                         includeSingle: false,
-                        ct);
+                        ct, alreadyLocked);
                     if (next is not null)
                     {
                         const string yieldSingleSql = """
@@ -468,7 +488,7 @@ namespace gym_system.Infrastructures
                     updatedAt,
                     operatorId,
                     includeSingle: true,
-                    ct);
+                    ct, alreadyLocked);
                 if (next is not null)
                 {
                     await ActivatePassAsync(next, updatedAt, operatorId, ct);
@@ -535,9 +555,10 @@ namespace gym_system.Infrastructures
         // Preview treats the fixed last credit as depleted today without changing any ticket.
         internal static async Task<List<QueuedPassRow>> ReadCandidatesAsync(
             ISqlSession session, string ownerId, DateTime now, int? justEndedPassSn,
-            bool includeSingle, int? pendingDepletion, CancellationToken ct)
+            bool includeSingle, int? pendingDepletion, CancellationToken ct, bool alreadyLocked = false)
         {
-            const string nextSql = """
+            var hint = alreadyLocked ? string.Empty : " WITH (UPDLOCK, HOLDLOCK)";
+            var nextSql = $"""
                 SELECT
                     p.pass_sn,
                     p.ticket_plan_kind_code,
@@ -549,7 +570,7 @@ namespace gym_system.Infrastructures
                     source.valid_edate AS source_valid_edate,
                     source.ended_at AS source_ended_at,
                     source.end_reason AS source_end_reason
-                FROM dbo.sdt_ticket_pass AS p WITH (UPDLOCK, HOLDLOCK)
+                FROM dbo.sdt_ticket_pass AS p{hint}
                 INNER JOIN dbo.order_items AS i
                     ON i.order_items_sn = p.order_items_sn
                     AND i.orders_sn = p.orders_sn
@@ -601,12 +622,12 @@ namespace gym_system.Infrastructures
             DateTime updatedAt,
             string operatorId,
             bool includeSingle,
-            CancellationToken ct)
+            CancellationToken ct, bool alreadyLocked)
         {
             while (true)
             {
                 var candidates = await ReadCandidatesAsync(_session, ownerId, updatedAt,
-                    justEndedPassSn, includeSingle, null, ct);
+                    justEndedPassSn, includeSingle, null, ct, alreadyLocked);
                 if (candidates.Count == 0)
                 {
                     return null;
@@ -668,7 +689,7 @@ namespace gym_system.Infrastructures
                             updatedAt,
                             operatorId,
                             includeSingle,
-                            ct);
+                            ct, alreadyLocked);
                     }
 
                     return new QueuedPassActivation

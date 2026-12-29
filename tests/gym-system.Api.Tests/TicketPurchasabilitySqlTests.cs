@@ -152,20 +152,21 @@ public sealed class TicketPurchasabilitySqlTests
     public async Task Cancellation_ShouldPreserveOriginalDeadlineAndPermitReplacement()
     {
         await using var f = new TicketSqlFixture();
+        var actor = await f.Operator();
         f.Clock.Value = new DateTime(2026, 9, 5, 23, 50, 0);
         var user = await f.AddStudent();
         var code = await f.AddPlan();
         var source = await f.SeedPass(user, code, "Expire", new DateTime(2026, 7, 29), new DateTime(2026, 8, 27));
         var child = await f.SeedPass(user, code, source: source.Sn);
         using var scope = f.Provider.CreateScope();
-        await scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(child.Id, f.Marker);
+        await scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(child.Id, actor);
         Assert.Equal("Cancelled", (await f.Pass(child.Sn)).Status);
         using var c = f.Open();
         Assert.Equal("Paid", await c.QuerySingleAsync<string>("SELECT order_items_payment_state FROM dbo.order_items WHERE order_items_sn=@ItemSn", child));
         var service = scope.ServiceProvider.GetRequiredService<RenewalTicketPassEligibilityService>();
         Assert.NotNull((await service.EvaluateAsync(user, "MONTHLY", f.Clock.Now(), false, default)).Eligibility);
         var replacement = await f.SeedPass(user, code, source: source.Sn); // filtered unique index frees cancelled link.
-        await scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(replacement.Id, f.Marker);
+        await scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(replacement.Id, actor);
         Assert.NotNull((await service.EvaluateAsync(user, "MONTHLY", f.Clock.Now(), false, default)).Eligibility);
         f.Clock.Value = new DateTime(2026, 9, 6);
         Assert.Equal("RENEWAL_WINDOW_EXPIRED", (await service.EvaluateAsync(user, "MONTHLY", f.Clock.Now(), false, default)).FailureCode);
@@ -232,6 +233,7 @@ public sealed class TicketPurchasabilitySqlTests
     public async Task TicketPassContract_ShouldPreserveSecondsAndMatchCancellationRules()
     {
         await using var f = new TicketSqlFixture();
+        var actor = await f.Operator();
         f.Clock.Value = new DateTime(2026, 9, 6, 0, 0, 7);
         var user = await f.AddStudent();
         var code = await f.AddPlan();
@@ -252,14 +254,14 @@ public sealed class TicketPurchasabilitySqlTests
         Assert.Equal("2026-09-06", queued.PaidAt);
         Assert.Equal("2026-09-06T00:00:07+08:00", queued.PaidAtTimestamp);
         Assert.False(Assert.Single(rows, p => p.PassId == source.Id).CanCancel);
-        await scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(child.Id, f.Marker);
+        await scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(child.Id, actor);
         Assert.False(Assert.Single(await Read(), p => p.PassId == child.Id).CanCancel);
         // Advance until another renewal is Active; being unused must not permit cancellation.
         var replacement = await f.SeedPass(user, code, source: source.Sn);
         f.Clock.Value = f.Clock.Value.AddDays(20);
         Assert.False(Assert.Single(await Read(), p => p.PassId == replacement.Id).CanCancel);
         Assert.Equal("Active", (await f.Pass(replacement.Sn)).Status);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(replacement.Id, f.Marker));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(replacement.Id, actor));
         Assert.Equal("Active", (await f.Pass(replacement.Sn)).Status);
     }
 
@@ -267,13 +269,14 @@ public sealed class TicketPurchasabilitySqlTests
     public async Task CancellationRetry_ShouldEndAtNextTaiwanDayWithoutResettingGrace()
     {
         await using var f = new TicketSqlFixture();
+        var actor = await f.Operator();
         f.Clock.Value = new DateTime(2026, 9, 5, 23, 50, 0);
         var user = await f.AddStudent();
         var code = await f.AddPlan();
         var source = await f.SeedPass(user, code, "Expire", new DateTime(2026, 8, 1), new DateTime(2026, 9, 1));
         var child = await f.SeedPass(user, code, source: source.Sn);
         using var scope = f.Provider.CreateScope();
-        await scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(child.Id, f.Marker);
+        await scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(child.Id, actor);
         var service = scope.ServiceProvider.GetRequiredService<RenewalTicketPassEligibilityService>();
         Assert.NotNull((await service.EvaluateAsync(user, "MONTHLY", new DateTime(2026, 9, 6, 23, 59, 59), false, default)).Eligibility);
         Assert.Equal("RENEWAL_RETRY_EXPIRED", (await service.EvaluateAsync(user, "MONTHLY", new DateTime(2026, 9, 7), false, default)).FailureCode);
@@ -314,13 +317,14 @@ public sealed class TicketPurchasabilitySqlTests
     public async Task CancellationReplacement_ShouldYieldSingleAndKeepOriginalSource()
     {
         await using var f = new TicketSqlFixture();
+        var actor = await f.Operator();
         var user = await f.AddStudent();
         var code = await f.AddPlan(rule: "RENEWAL");
         var source = await f.SeedPass(user, code, "Expire", f.Clock.Now().Date.AddDays(-30), f.Clock.Now().Date.AddDays(-1));
         var child = await f.SeedPass(user, code, source: source.Sn);
         var single = await f.SeedPass(user, "SINGLE");
         using var scope = f.Provider.CreateScope();
-        await scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(child.Id, f.Marker);
+        await scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(child.Id, actor);
         Assert.Equal("Active", (await f.Pass(single.Sn)).Status);
         await f.Transaction(sp => sp.GetRequiredService<TicketPurchaseService>().PurchaseAsync(new()
         {
@@ -357,6 +361,7 @@ public sealed class TicketPurchasabilitySqlTests
     public async Task ConcurrentPurchaseAndCancellation_ShouldKeepOneActiveAndMatchingSnapshot()
     {
         await using var f = new TicketSqlFixture();
+        var actor = await f.Operator();
         var user = await f.AddStudent();
         var code = await f.AddPlan();
         var source = await f.SeedPass(user, code, "Expire", f.Clock.Now().Date.AddDays(-30), f.Clock.Now().Date.AddDays(-1));
@@ -367,7 +372,7 @@ public sealed class TicketPurchasabilitySqlTests
         {
             using var scope = f.Provider.CreateScope();
             await gate.Task;
-            try { await scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(child.Id, f.Marker); }
+            try { await scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(child.Id, actor); }
             catch (InvalidOperationException) { Assert.Equal("Active", (await f.Pass(child.Sn)).Status); }
         }
         async Task Purchase()

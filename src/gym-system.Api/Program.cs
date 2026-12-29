@@ -1,3 +1,4 @@
+using gym_system.Application.OrdersUseCase.Commands.CancelOrder;
 using System.Text;
 using gym_system.Application.GateDevicesUseCase;
 using gym_system.Application.GymAccessUseCase;
@@ -126,6 +127,8 @@ builder.Services.AddScoped<CancelScheduleSessionHandler>();
 builder.Services.AddScoped<GetPurchasableTicketPlansForStudentHandler>();
 builder.Services.AddScoped<CreateOrderHandler>();
 builder.Services.AddScoped<PayOrderHandler>();
+builder.Services.AddScoped<CancelOrderHandler>();
+builder.Services.AddScoped<UnpaidTicketOrderCancellationService>();
 builder.Services.AddScoped<CancelQueuedRenewalHandler>();
 builder.Services.AddScoped<GetStudentTicketPassesHandler>();
 builder.Services.AddScoped<IGymAccessEligibilityService, GymAccessEligibilityService>();

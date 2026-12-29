@@ -4,6 +4,9 @@ namespace gym_system.Application.TicketsUseCase.Services;
 
 public interface ICurrentTicketService
 {
+    Task<CurrentTicketSnapshot?> ReconcileLockedAsync(string studentId, DateTime evaluatedAt,
+        string operatorId, CancellationToken ct = default) => throw new NotSupportedException();
+
     /// <summary>
     /// Reconciles authoritative passes and synchronizes the profile projection.
     /// The caller owns the transaction; this service never begins or commits one.

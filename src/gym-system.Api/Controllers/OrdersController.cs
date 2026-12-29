@@ -1,3 +1,5 @@
+using gym_system.Application.OrdersUseCase.Commands.CancelOrder;
+using gym_system.Application.OrdersUseCase.Services;
 using gym_system.Application.Common;
 using Microsoft.AspNetCore.Authorization;
 using gym_system.Api.Contracts.Orders;
@@ -20,6 +22,35 @@ namespace gym_system.Api.Controllers
         {
             _handler = handler;
             _payHandler = payHandler;
+        }
+
+        [Authorize]
+        [HttpPost("{orderId}/cancel")]
+        public async Task<IActionResult> CancelAsync(string orderId,
+            [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] CancelOrderRequest? request,
+            [FromServices] CancelOrderHandler handler, CancellationToken ct)
+        {
+            if (request?.PassIds is { Length: > 0 })
+                return BadRequest(new { code = "PARTIAL_CANCELLATION_NOT_ALLOWED", message = "僅能整單取消" });
+            try
+            {
+                await handler.Handle(orderId, request?.Reason, User.FindFirst("sub")?.Value ?? string.Empty, ct);
+                return NoContent();
+            }
+            catch (ForbiddenException) { return Forbid(); }
+            catch (OrderCancellationRejectedException ex)
+            {
+                return ex.ReasonCode switch
+                {
+                    "ORDER_NOT_FOUND" => NotFound(new { code = ex.ReasonCode, ex.Message }),
+                    "CANCELLATION_REASON_REQUIRED" => BadRequest(new { code = ex.ReasonCode, ex.Message }),
+                    _ => Conflict(new { code = "ORDER_CANCELLATION_REJECTED", ex.ReasonCode, ex.Message, ex.RelatedPassIds })
+                };
+            }
+            catch
+            {
+                return StatusCode(500, new { message = "取消失敗，請稍後再試" });
+            }
         }
 
         [Authorize]
@@ -134,4 +165,3 @@ namespace gym_system.Api.Controllers
         }
     }
 }
-

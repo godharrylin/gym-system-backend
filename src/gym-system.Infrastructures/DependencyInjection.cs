@@ -38,6 +38,8 @@ namespace gym_system.Infrastructures
             services.AddScoped<ITicketPlanRepository, InMemoryTicketPlanRepository>();
             services.AddScoped<IOrderRepository, InMemoryOrderRepository>();
             services.AddScoped<ITicketPassRepository, InMemoryTicketPassRepository>();
+            services.AddSingleton<MemoryCancellationRecords>();
+            services.AddScoped<IOrderCancellationRepository, InMemoryOrderCancellationRepository>();
             
             services.AddScoped<ISqlConnectionFactory, SqlConnectionFactory>();
             services.AddScoped<ITicketPlanCatalogQueryService, DapperTicketPlanCatalogQueryService>();
@@ -93,6 +95,7 @@ namespace gym_system.Infrastructures
             services.AddScoped<IStudentProfileRepository, SqlStudentProfileRepository>();
             services.AddScoped<ITicketPlanRepository, SqlTicketPlanRepository>();
             services.AddScoped<IOrderRepository, SqlOrderRepository>();
+            services.AddScoped<IOrderCancellationRepository, SqlOrderCancellationRepository>();
             services.AddScoped<ITicketPassRepository, SqlTicketPassRepository>();
 
             return services;
@@ -340,7 +343,7 @@ namespace gym_system.Infrastructures
 
         public Task<bool> UpdateCurrentTicketAsync(string userId, CurrentTicketSnapshot snapshot, CancellationToken ct)
         {
-            var profile = _store.Profiles.FirstOrDefault(x => x.UserId == userId);
+            var profile = _transaction.PendingProfile ?? _store.Profiles.FirstOrDefault(x => x.UserId == userId);
             if (profile is null)
             {
                 return Task.FromResult(false);
@@ -351,7 +354,7 @@ namespace gym_system.Infrastructures
         }
         public Task<bool> ClearCurrentTicketAsync(string userId, DateTime updatedAt, CancellationToken ct)
         {
-            var profile = _store.Profiles.FirstOrDefault(x => x.UserId == userId);
+            var profile = _transaction.PendingProfile ?? _store.Profiles.FirstOrDefault(x => x.UserId == userId);
             if (profile is null)
             {
                 return Task.FromResult(false);
@@ -420,13 +423,13 @@ namespace gym_system.Infrastructures
         {
             var index = FindIndex(orderId);
             if (index < 0) return Task.FromResult<OrderHeader?>(null);
-            var o = _store.Orders[index];
+            var o = _transaction.OrderAt(index);
             return Task.FromResult<OrderHeader?>(new(index + 1, o.Id, o.BuyerId, o.PaymentState.ToString(), o.ActualAmount));
         }
 
         public Task<IReadOnlyList<OrderLine>> LockItemsAsync(int orderSn, CancellationToken ct)
         {
-            var order = _store.Orders[orderSn - 1];
+            var order = _transaction.OrderAt(orderSn - 1);
             return Task.FromResult<IReadOnlyList<OrderLine>>(order.Items.Select((i, index) =>
                 new OrderLine(i.OrderId == order.Id ? orderSn : 0, index + 1, i.Type.ToString(),
                     i.PaymentState.ToString(), i.PaidAt, i.Quantity, i.UnitPrice, i.TotalAmount, i.ActualAmount)).ToList());
@@ -556,7 +559,7 @@ namespace gym_system.Infrastructures
         public Task LockOwnerAsync(string ownerId, CancellationToken ct) =>
             _transaction.LockOwnerAsync(ownerId, ct);
 
-        public Task<CancelledTicketPassResult?> CancelQueuedRenewalAsync(
+        public async Task<CancelledTicketPassResult?> CancelQueuedRenewalAsync(
             string passId,
             DateTime cancelledAt,
             string operatorId,
@@ -567,23 +570,46 @@ namespace gym_system.Infrastructures
                 .FirstOrDefault(x => x.Pass.Id.Equals(passId, StringComparison.OrdinalIgnoreCase));
             if (item is null)
             {
-                return Task.FromResult<CancelledTicketPassResult?>(null);
+                return null;
             }
 
-            item.Pass.Cancel(cancelledAt);
-            return Task.FromResult<CancelledTicketPassResult?>(new CancelledTicketPassResult
+            await LockOwnerAsync(item.Pass.OwnerId, ct);
+            var pass = _store.Passes[item.PassSn - 1];
+            var order = _store.Orders.SingleOrDefault(o => o.Id == pass.OrderId && o.BuyerId == pass.OwnerId);
+            if (order?.PaymentState != OrderOverallPaymentState.Paid ||
+                !order.Items.Any(i => i.OrderId == order.Id && i.Id == pass.OrderItemId && i.PaymentState == OrderItemPaymentState.Paid))
+                throw new InvalidOperationException("僅已付款續約票可單張取消");
+            if (pass.RenewedFromPassSn is not int sn || sn < 1 || sn > _store.Passes.Count ||
+                _store.Passes[sn - 1].OwnerId != pass.OwnerId)
+                throw new InvalidOperationException("續約來源票不存在");
+            pass.Cancel(cancelledAt);
+            return new CancelledTicketPassResult
             {
-                PassId = item.Pass.Id,
-                OwnerId = item.Pass.OwnerId,
-                SourcePassSn = item.Pass.RenewedFromPassSn!.Value
-            });
+                PassId = pass.Id,
+                OwnerId = pass.OwnerId,
+                SourcePassSn = sn
+            };
         }
-        public Task<CurrentTicketSnapshot?> ReconcileCurrentAsync(
+        public Task<CurrentTicketSnapshot?> ReconcileLockedAsync(string ownerId, DateOnly today,
+            DateTime updatedAt, string operatorId, CancellationToken ct)
+        {
+            if (_transaction.PendingProfile?.UserId != ownerId)
+                throw new InvalidOperationException("缺少取消工作副本");
+            return ReconcileCore(ownerId, today, updatedAt);
+        }
+
+        public async Task<CurrentTicketSnapshot?> ReconcileCurrentAsync(
             string ownerId,
             DateOnly today,
             DateTime updatedAt,
             string operatorId,
             CancellationToken ct)
+        {
+            await LockOwnerAsync(ownerId, ct);
+            return await ReconcileCore(ownerId, today, updatedAt);
+        }
+
+        private Task<CurrentTicketSnapshot?> ReconcileCore(string ownerId, DateOnly today, DateTime updatedAt)
         {
             var ownerPasses = GetOwnerPasses(ownerId).Where(x => x.OrderCreatedAt <= updatedAt).ToList();
             var active = ownerPasses
@@ -659,10 +685,10 @@ namespace gym_system.Infrastructures
 
         private IEnumerable<InMemoryPassItem> GetOwnerPasses(string ownerId)
         {
-            var orders = _store.Orders.ToDictionary(o => o.Id, StringComparer.OrdinalIgnoreCase);
+            var orders = _store.Orders.Select((_, i) => _transaction.OrderAt(i)).ToDictionary(o => o.Id, StringComparer.OrdinalIgnoreCase);
             for (var index = 0; index < _store.Passes.Count; index++)
             {
-                var pass = _store.Passes[index];
+                var pass = _transaction.PassAt(index);
                 if (!pass.OwnerId.Equals(ownerId, StringComparison.OrdinalIgnoreCase))
                     continue;
 
@@ -718,8 +744,8 @@ namespace gym_system.Infrastructures
                         continue;
                     }
 
-                    var source = _store.Passes[sourceIndex];
-                    if (source.ValidStatus is not TicketValidStatus.Expire
+                    var source = _transaction.PassAt(sourceIndex);
+                    if (source.OwnerId != item.Pass.OwnerId || source.ValidStatus is not TicketValidStatus.Expire
                         and not TicketValidStatus.Depleted)
                     {
                         continue;
@@ -792,12 +818,103 @@ namespace gym_system.Infrastructures
         }
     }
 
+    public sealed record MemoryCancellationAudit(Guid BatchId, int OrderSn, int? ItemSn,
+        string OldValue, string NewValue, string OperatorId, DateTime At, string Reason);
+
+    public sealed class MemoryCancellationRecords
+    {
+        public List<UsageEvidence> Evidence { get; } = [];
+        public List<MemoryCancellationAudit> Audit { get; } = [];
+    }
+
+    internal sealed class InMemoryOrderCancellationRepository(InMemoryStore store, MemoryTransaction transaction,
+        MemoryCancellationRecords records) : IOrderCancellationRepository
+    {
+        public Task<CancellationSet> LockPassesAsync(LockedOrder order, CancellationToken ct)
+        {
+            var target = store.Orders[order.Header.OrderSn - 1];
+            var passes = new List<CancellationPass>();
+            var foreign = false;
+            for (var i = 0; i < store.Passes.Count; i++)
+            {
+                var pass = store.Passes[i];
+                // In memory item serials are local to each order.
+                var line = target.Items.ToList().FindIndex(item => item.Id == pass.OrderItemId) + 1;
+                var sameOrder = target.Id == pass.OrderId;
+                if (pass.OwnerId != target.BuyerId)
+                {
+                    if (sameOrder || line != 0) foreign = true;
+                    continue;
+                }
+                passes.Add(new(i + 1, pass.Id, sameOrder ? order.Header.OrderSn : 0, line, pass.OwnerId,
+                    pass.ValidStatus.ToString(), pass.RenewedFromPassSn, pass.CreditsTotal, pass.CreditsRemaining,
+                    pass.Plan.Type == TicketPlanType.Pack));
+            }
+            return Task.FromResult(new CancellationSet(target.BuyAt, passes, foreign));
+        }
+
+        public Task<IReadOnlyList<UsageEvidence>> ReadEvidenceAsync(string ownerId,
+            IReadOnlyList<CancellationPass> targets, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<UsageEvidence>>(records.Evidence.Select(e =>
+                e.PassId != null && !store.Passes.Any(p => p.Id == e.PassId && p.OwnerId == e.OwnerId)
+                    ? e with { ConflictingOwner = true } : e).ToArray());
+
+        public Task CancelAsync(CancellationWrite change, CancellationToken ct)
+        {
+            var index = change.Order.Header.OrderSn - 1;
+            var original = store.Orders[index];
+            var copy = original.CopyForCancellation();
+            if (copy.Items.Count != change.Order.Items.Count) throw new InvalidOperationException("明細筆數不符");
+            copy.CancelUnpaid(change.At, change.OperatorId);
+            foreach (var item in copy.Items) item.CancelUnpaid(change.At, change.OperatorId);
+            transaction.PendingOrder = (index, copy);
+            for (int i = 0; i < store.Passes.Count; i++)
+                if (store.Passes[i].OwnerId == copy.BuyerId)
+                    transaction.PendingPasses.Add(i, store.Passes[i].CopyForCancellation());
+            foreach (var target in change.Targets)
+                transaction.PendingPasses[target.Sn - 1].CancelUnpaid(change.At);
+
+            var profileIndex = store.Profiles.FindIndex(p => p.UserId == copy.BuyerId);
+            var profile = store.Profiles[profileIndex];
+            var pending = StudentProfile.Rehydrate(profile.UserId, profile.LastVisitAt, profile.CurrentTicket);
+            transaction.PendingProfile = pending;
+            transaction.Publish = () =>
+            {
+                lock (store)
+                {
+                    if (store.Orders[index] != original || original.PaymentState != OrderOverallPaymentState.UnPaid ||
+                        original.Items.Count != copy.Items.Count || original.Items.Any(i => i.PaymentState != OrderItemPaymentState.UnPaid || i.PaidAt != null)
+                        || transaction.Audit.Count != copy.Items.Count + 1)
+                        throw new InvalidOperationException("取消資料已變更或稽核不完整");
+                    store.Orders[index] = copy;
+                    foreach (var (key, pass) in transaction.PendingPasses) store.Passes[key] = pass;
+                    store.Profiles[profileIndex] = pending;
+                    records.Audit.AddRange(transaction.Audit);
+                }
+            };
+            return Task.CompletedTask;
+        }
+
+        public Task AuditAsync(CancellationWrite change, CancellationToken ct)
+        {
+            foreach (var item in change.Order.Items.Select(i => (int?)i.OrderItemSn).Prepend(null))
+                transaction.Audit.Add(new(change.BatchId, change.Order.Header.OrderSn, item,
+                    "UnPaid", "Cancel", change.OperatorId, change.At, change.Reason));
+            return Task.CompletedTask;
+        }
+    }
+
     internal sealed class MemoryTransaction(InMemoryStore store) : IDisposable
     {
         private readonly Dictionary<string, SemaphoreSlim> _held = new();
         public bool Active { get; set; }
         public StudentProfile? PendingProfile { get; set; }
         public Action? Publish { get; set; }
+        public (int Index, Order Value)? PendingOrder { get; set; }
+        public Dictionary<int, TicketPass> PendingPasses { get; } = [];
+        public List<MemoryCancellationAudit> Audit { get; } = [];
+        public Order OrderAt(int index) => PendingOrder is { } p && p.Index == index ? p.Value : store.Orders[index];
+        public TicketPass PassAt(int index) => PendingPasses.GetValueOrDefault(index) ?? store.Passes[index];
 
         public async Task LockOwnerAsync(string ownerId, CancellationToken ct)
         {
@@ -811,6 +928,9 @@ namespace gym_system.Infrastructures
         {
             Publish = null;
             PendingProfile = null;
+            PendingOrder = null;
+            PendingPasses.Clear();
+            Audit.Clear();
             Active = false;
             foreach (var gate in _held.Values) gate.Release();
             _held.Clear();

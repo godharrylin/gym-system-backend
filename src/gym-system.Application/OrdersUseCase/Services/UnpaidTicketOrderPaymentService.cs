@@ -52,7 +52,7 @@ public sealed class UnpaidTicketOrderPaymentService(
         }
     }
 
-    private static void ValidateOrder(OrderHeader header, IReadOnlyList<OrderLine> items)
+    internal static void ValidateOrder(OrderHeader header, IReadOnlyList<OrderLine> items)
     {
         if (header.PaymentState != "UnPaid")
             throw new InvalidOperationException(header.PaymentState switch
@@ -80,7 +80,7 @@ public sealed class UnpaidTicketOrderPaymentService(
             throw new InvalidOperationException("明細成交金額合計與訂單不符");
     }
 
-    private static void ValidatePasses(OrderHeader header, IReadOnlyList<OrderLine> items, IReadOnlyList<OrderPass> tickets)
+    internal static void ValidatePasses(OrderHeader header, IReadOnlyList<OrderLine> items, IReadOnlyList<OrderPass> tickets)
     {
         var byItem = tickets.ToLookup(t => t.OrderItemSn);
         if (tickets.Any(t => t.OwnerId != header.BuyerId))

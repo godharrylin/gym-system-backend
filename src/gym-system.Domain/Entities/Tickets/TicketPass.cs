@@ -183,6 +183,20 @@ namespace gym_system.Domain.Entities.Tickets
             }
         }
 
+        public TicketPass CopyForCancellation() => (TicketPass)MemberwiseClone();
+
+        public void CancelUnpaid(DateTime cancelledAt)
+        {
+            if (PaymentState != PaymentState.UnPaid ||
+                ValidStatus is not (TicketValidStatus.UnActive or TicketValidStatus.Active or TicketValidStatus.Expire)
+                || CreditsRemaining != CreditsTotal)
+                throw new InvalidOperationException("票券不符合未付款取消資格");
+
+            ValidStatus = TicketValidStatus.Cancelled;
+            EndReason = TicketEndReason.Cancelled;
+            EndedAt = cancelledAt;
+        }
+
         public void Cancel(DateTime cancelledAt)
         {
             if (RenewedFromPassSn is null)

@@ -251,9 +251,21 @@ internal sealed class TicketSqlFixture : IAsyncDisposable
             var name = await c.QuerySingleOrDefaultAsync<string>("SELECT usr_name FROM dbo.users WHERE usr_id=@id", new { id }, tx);
             if (name is not null && name != Marker) throw new InvalidOperationException("Cleanup ownership mismatch: " + Marker);
             await c.ExecuteAsync("""
-                DELETE dbo.sdt_ticket_pass WHERE owner_id=@id;
-                DELETE i FROM dbo.order_items i JOIN dbo.orders o ON o.orders_sn=i.orders_sn WHERE o.orders_buyer_id=@id;
-                DELETE dbo.orders WHERE orders_buyer_id=@id;
+                -- Audit keys also contain nonnumeric business IDs. Convert only fixture keys to text.
+                DELETE a FROM dbo.order_audit_logs a
+                JOIN dbo.orders o ON a.orders_sn=CONVERT(nvarchar(50),o.orders_sn)
+                WHERE o.orders_buyer_id=@id AND o.orders_buyer_name=@Marker
+                  AND a.old_value=N'UnPaid' AND a.new_value=N'Cancel'
+                  AND ((a.target_table=N'orders' AND a.order_items_sn IS NULL)
+                    OR (a.target_table=N'order_items' AND EXISTS (
+                        SELECT 1 FROM dbo.order_items i WHERE i.orders_sn=o.orders_sn
+                        AND a.order_items_sn=CONVERT(nvarchar(50),i.order_items_sn))));
+                DELETE p FROM dbo.sdt_ticket_pass p
+                JOIN dbo.orders o ON o.orders_sn=p.orders_sn
+                WHERE p.owner_id=@id AND o.orders_buyer_id=@id AND o.orders_buyer_name=@Marker;
+                DELETE i FROM dbo.order_items i JOIN dbo.orders o ON o.orders_sn=i.orders_sn
+                WHERE o.orders_buyer_id=@id AND o.orders_buyer_name=@Marker;
+                DELETE dbo.orders WHERE orders_buyer_id=@id AND orders_buyer_name=@Marker;
                 DELETE dbo.sdt_profile WHERE usr_id=@id;
                 DELETE dbo.user_role WHERE usr_id=@id;
                 DELETE dbo.users WHERE usr_id=@id AND usr_name=@Marker;
