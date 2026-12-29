@@ -2,6 +2,7 @@ using Dapper;
 using gym_system.Api.Controllers;
 using gym_system.Application.MembersUseCase.Commands.UpdateStudent;
 using gym_system.Application.MembersUseCase.Queries.GetStudentMemberList;
+using gym_system.Domain.Enums;
 using gym_system.Domain.Exceptions;
 using gym_system.Domain.Repositories;
 using Microsoft.AspNetCore.Authorization;
@@ -13,12 +14,14 @@ namespace gym_system.Api.Tests;
 [Collection("Ticket SQL")]
 public sealed class StudentMemberListTests
 {
-    private static Task<StudentMemberListResult> List(TicketSqlFixture f, GetStudentMemberListQuery? query = null)
+    private static async Task<StudentMemberListResult> List(TicketSqlFixture f, GetStudentMemberListQuery? query = null)
     {
         // Infrastructure query factory opens/disposes a connection per request.
         var service = f.Provider.GetRequiredService<IStudentMemberListQueryService>();
-        return new GetStudentMemberListHandler(service, f.Clock).Handle(
-            query ?? new() { Keyword = f.Marker, PageSize = 100 }, default);
+        return await new GetStudentMemberListHandler(service, f.Clock,
+            f.Provider.GetRequiredService<gym_system.Application.Common.Authorization.IUserPermissionService>(),
+            f.Provider.GetRequiredService<IUserRepository>()).Handle(
+            query ?? new() { Keyword = f.Marker, PageSize = 100 }, await f.Operator(), default);
     }
 
     private static UpdateStudentHandler Editor(IServiceProvider sp) => new(
@@ -26,10 +29,14 @@ public sealed class StudentMemberListTests
         sp.GetRequiredService<IStudentProfileRepository>(), sp.GetRequiredService<IUnitOfWork>());
 
     [Fact]
-    public void EndpointsRequireAdmin()
+    public void Authorization_07_22_ShouldSeparateGetAndPatch()
     {
-        var auth = Assert.Single(typeof(StudentsController).GetCustomAttributes(typeof(AuthorizeAttribute), true));
-        Assert.Equal("Admin", ((AuthorizeAttribute)auth).Roles);
+        var type = typeof(StudentsController);
+        Assert.Empty(type.GetCustomAttributes(typeof(AuthorizeAttribute), true));
+        var get = type.GetMethod(nameof(StudentsController.Get))!;
+        var patch = type.GetMethod(nameof(StudentsController.Update))!;
+        Assert.Null(Assert.Single(get.GetCustomAttributes(false).OfType<AuthorizeAttribute>()).Roles);
+        Assert.Equal("Admin", Assert.Single(patch.GetCustomAttributes(false).OfType<AuthorizeAttribute>()).Roles);
     }
 
     [Theory]
@@ -39,16 +46,16 @@ public sealed class StudentMemberListTests
     [InlineData(int.MaxValue, 100)]
     public async Task InvalidPaginationIsRejectedBeforeDatabase(int page, int size)
     {
-        var handler = new GetStudentMemberListHandler(null!, null!);
-        await Assert.ThrowsAsync<ArgumentException>(() => handler.Handle(new() { Page = page, PageSize = size }, default));
+        var handler = new GetStudentMemberListHandler(null!, null!, null!, null!);
+        await Assert.ThrowsAsync<ArgumentException>(() => handler.Handle(new() { Page = page, PageSize = size }, "admin", default));
     }
 
     [Fact]
     public async Task UnsupportedFiltersAreRejected()
     {
-        var handler = new GetStudentMemberListHandler(null!, null!);
-        await Assert.ThrowsAsync<ArgumentException>(() => handler.Handle(new() { ValidStates = ["Expired"] }, default));
-        await Assert.ThrowsAsync<ArgumentException>(() => handler.Handle(new() { PaymentStates = ["VisitedToday"] }, default));
+        var handler = new GetStudentMemberListHandler(null!, null!, null!, null!);
+        await Assert.ThrowsAsync<ArgumentException>(() => handler.Handle(new() { ValidStates = ["Expired"] }, "admin", default));
+        await Assert.ThrowsAsync<ArgumentException>(() => handler.Handle(new() { PaymentStates = ["VisitedToday"] }, "admin", default));
     }
 
     [SqlServerFact]
@@ -143,9 +150,8 @@ public sealed class StudentMemberListTests
         var plan = await f.AddPlan();
         var user = await f.AddStudent();
         var first = await f.SeedPass(user, plan, "Active", end: f.Clock.Now().Date.AddDays(1));
-        var next = await f.SeedPass(user, plan, "UnActive");
+        var next = await f.SeedPass(user, plan, "UnActive", paymentState: PaymentState.UnPaid);
         using var c = f.Open();
-        await c.ExecuteAsync("UPDATE dbo.order_items SET order_items_payment_state='UnPaid',order_items_paid_at=NULL WHERE order_items_sn=@sn", new { sn = next.ItemSn });
         var row = Assert.Single((await List(f)).Items);
         Assert.Equal(first.Id, row.CurrentPassId);
         Assert.Equal("Paid", row.PaymentState);
@@ -161,7 +167,6 @@ public sealed class StudentMemberListTests
         await using var f = new TicketSqlFixture();
         var plan = await f.AddPlan();
         var expected = new List<string>();
-        using var c = f.Open();
         // Insert in reverse display order so insertion order cannot accidentally satisfy the assertion.
         foreach (var state in new string?[] { null, "Cancelled", "Depleted", "Expire", "UnActive", "Active", "Expiring" })
         {
@@ -172,8 +177,7 @@ public sealed class StudentMemberListTests
                     end: state == "Expiring" ? f.Clock.Now().Date.AddDays(7) : f.Clock.Now().Date.AddDays(8));
         }
         var unpaidUser = await f.AddStudent();
-        var unpaidPass = await f.SeedPass(unpaidUser, plan, "Active", end: f.Clock.Now().Date);
-        await c.ExecuteAsync("UPDATE dbo.order_items SET order_items_payment_state='UnPaid',order_items_paid_at=NULL WHERE order_items_sn=@sn", new { sn = unpaidPass.ItemSn });
+        await f.SeedPass(unpaidUser, plan, "Active", end: f.Clock.Now().Date, paymentState: PaymentState.UnPaid);
         expected.Insert(0, unpaidUser);
         Assert.Equal(expected, (await List(f)).Items.Select(x => x.Id));
     }

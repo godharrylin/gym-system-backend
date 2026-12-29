@@ -43,7 +43,10 @@ namespace gym_system.Infrastructures
             
             services.AddScoped<ISqlConnectionFactory, SqlConnectionFactory>();
             services.AddScoped<ITicketPlanCatalogQueryService, DapperTicketPlanCatalogQueryService>();
-            services.AddScoped<IStudentTicketPassQueryService, DapperStudentTicketPassQueryService>();
+            services.AddScoped<gym_system.Application.MembersUseCase.Queries.GetStudentMemberList.IStudentMemberListQueryService,
+                gym_system.Infrastructures.Queries.Students.InMemoryStudentMemberListQueryService>();
+            services.AddScoped<IStudentTicketPassQueryService, InMemoryStudentTicketPassQueryService>();
+            services.AddScoped<IStudentTicketAccountQueryService, InMemoryStudentTicketAccountQueryService>();
 
             return services;
         }
@@ -92,6 +95,7 @@ namespace gym_system.Infrastructures
             services.AddScoped<ISqlConnectionFactory, SqlConnectionFactory>();
             services.AddScoped<ITicketPlanCatalogQueryService, DapperTicketPlanCatalogQueryService>();
             services.AddScoped<IStudentTicketPassQueryService, DapperStudentTicketPassQueryService>();
+            services.AddScoped<IStudentTicketAccountQueryService, DapperStudentTicketAccountQueryService>();
             services.AddScoped<IStudentProfileRepository, SqlStudentProfileRepository>();
             services.AddScoped<ITicketPlanRepository, SqlTicketPlanRepository>();
             services.AddScoped<IOrderRepository, SqlOrderRepository>();

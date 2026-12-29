@@ -115,6 +115,14 @@ public sealed class TicketPassDomainSqlTests
         using var scope = f.Provider.CreateScope();
         var controller = new StudentTicketPassesController(
             scope.ServiceProvider.GetRequiredService<GetStudentTicketPassesHandler>());
+        controller.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+        {
+            HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+            {
+                User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                    [new System.Security.Claims.Claim("sub", await f.Operator())], "Test"))
+            }
+        };
         var response = await controller.GetAsync(owner, default);
         var ok = Assert.IsType<OkObjectResult>(response.Result);
         var dto = Assert.Single(Assert.IsType<GetStudentTicketPassesResponse>(ok.Value).TicketPasses);

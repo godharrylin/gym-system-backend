@@ -271,4 +271,28 @@ public sealed partial class CreditReservationSqlTests
         await retry.Conflict("ORDER_ALREADY_CANCELLED");
         Assert.Equal(2, await f.Tickets.AuditCount(row.OrderId));
     }
+
+    [Fact]
+    public async Task Account_06_09_ShouldKeepCancelledHistoryWithoutDebt()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission("M_PASS", paymentState: PaymentState.UnPaid);
+        await using var host = new StudentQueryScenario(f.Tickets.Clock);
+        using var client = host.Client(await f.Tickets.Operator());
+        (await client.StudentsPage(f.Tickets.Marker)).OnlyStudent(f.Student);
+        await CheckCancellation(f, null);
+        Assert.Empty((await client.StudentsPage(f.Tickets.Marker)).Rows());
+        var result = await client.Account(f.Student);
+        var ticket = result.PassRow(f.Pass.Id);
+        Assert.Equal("Cancelled", ticket.Field("validStatus").GetString());
+        Assert.Equal("Cancel", ticket.Field("paymentStatus").GetString());
+        Assert.False(ticket.Field("canCancel").GetBoolean());
+        var order = result.OrderRow(await f.Tickets.OrderId(f.Pass));
+        Assert.Equal("Cancel", order.Field("paymentStatus").GetString());
+        Assert.Equal(100m, order.Field("actualAmount").GetDecimal());
+        Assert.Equal(0m, order.Field("outstandingAmount").GetDecimal());
+        Assert.Equal(0m, result.Field("totalOutstandingAmount").GetDecimal());
+        Assert.False(order.Field("canPay").GetBoolean());
+        Assert.False(order.Field("canCancelOrder").GetBoolean());
+    }
 }

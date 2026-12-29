@@ -66,4 +66,28 @@ public sealed partial class CreditReservationSqlTests
         Assert.Equal("Paid", row.CurrentPayment);
         Assert.Equal(f.Pass.Id, row.CurrentId);
     }
+
+    [Fact]
+    public async Task List_05_08_ShouldCollectFromDisabledMemberAccount()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission("M_PASS", paymentState: PaymentState.UnPaid);
+        using var db = f.Tickets.Open();
+        Assert.Equal(1, await db.ExecuteAsync("UPDATE dbo.users SET usr_active=0 WHERE usr_id=@Student AND usr_name=@Marker",
+            new { f.Student, f.Tickets.Marker }));
+        await using var host = new StudentQueryScenario(f.Tickets.Clock);
+        using var client = host.Client(await f.Tickets.Operator());
+        (await client.StudentsPage(f.Tickets.Marker)).OnlyStudent(f.Student);
+        var order = Assert.Single((await client.Account(f.Student)).Rows("orders"));
+        Assert.True(order.Field("canPay").GetBoolean());
+        Assert.Equal(100m, order.Field("outstandingAmount").GetDecimal());
+        Assert.Equal(100m, order.Field("actualAmount").GetDecimal());
+        var id = Assert.IsType<string>(order.Field("orderId").GetString());
+        Assert.Equal(await f.Tickets.OrderId(f.Pass), id);
+        await f.Tickets.CollectOriginal(f.Student, id);
+        Assert.Empty((await client.StudentsPage(f.Tickets.Marker)).Rows());
+        Assert.Equal(0m, (await client.Account(f.Student)).Field("totalOutstandingAmount").GetDecimal());
+        Assert.False(await db.ExecuteScalarAsync<bool>("SELECT usr_active FROM dbo.users WHERE usr_id=@Student", new { f.Student }));
+        await AssertGateDenial(f, "GYM_ACCOUNT_INACTIVE");
+    }
 }

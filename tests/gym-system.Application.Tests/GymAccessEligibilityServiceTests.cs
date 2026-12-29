@@ -388,14 +388,17 @@ public sealed class GymAccessEligibilityServiceTests
     }
 
     [Fact]
-    public async Task TicketQueryRefactor_ShouldPreserveMissingProfileNotFoundAndRollback()
+    public async Task TicketQuery_07_23_ShouldReportMissingProfileWithoutWrites()
     {
         var f = new Fixture();
-        f.Profiles.AllowUpdate = false;
-        var handler = new GetStudentTicketPassesHandler(f.History,
-            new CurrentTicketService(f.Passes, f.Profiles), f.Work, new Clock());
-        await Assert.ThrowsAsync<KeyNotFoundException>(() => handler.Handle("U1"));
-        Assert.Equal((1, 0, 1), (f.Work.Begins, f.Work.Commits, f.Work.Rollbacks));
+        f.Profiles.Profile = null;
+        f.Roles.Items = [Role(UserRoleCode.Admin)];
+        var handler = new GetStudentTicketPassesHandler(null!, f.Profiles,
+            new gym_system.Application.Common.Authorization.UserPermissionService(f.Roles), f.Users);
+        await Assert.ThrowsAsync<KeyNotFoundException>(() => handler.Handle("U1", "U1"));
+        Assert.Equal((0, 0, 0, 0, 0), (f.Work.Begins, f.Work.Commits, f.Work.Rollbacks,
+            f.Passes.Reconciliations, f.Profiles.Updates));
+        Assert.Null(f.Profiles.ClearedAt);
     }
 
     private static UserRole Role(UserRoleCode role, bool active = true) => UserRole.Assign("U1", role, Now, active);
@@ -456,7 +459,8 @@ public sealed class GymAccessEligibilityServiceTests
     {
         public IReadOnlyList<UserRole> Items = [Role(UserRoleCode.Student)];
         public Task<IReadOnlyList<UserRole>> GetActiveRolesAsync(string userId, CancellationToken ct) => Task.FromResult(Items);
-        public Task<UserRole?> GetUserRoleAsync(string userId, UserRoleCode roleType, CancellationToken ct) => throw new NotSupportedException();
+        public Task<UserRole?> GetUserRoleAsync(string userId, UserRoleCode roleType, CancellationToken ct) =>
+            Task.FromResult(Items.FirstOrDefault(r => r.UserId == userId && r.RoleCode == roleType));
         public Task<bool> AddRoleAsync(UserRole role, CancellationToken ct) => throw new NotSupportedException();
         public Task<bool> ReactivateRoleAsync(string userId, UserRoleCode roleType, CancellationToken ct) => throw new NotSupportedException();
         public Task<bool> SetRoleActiveAsync(string userId, UserRoleCode roleType, bool isActive, CancellationToken ct) => throw new NotSupportedException();

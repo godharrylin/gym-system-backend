@@ -627,4 +627,28 @@ public sealed partial class CreditReservationSqlTests
         Assert.Equal(0, await db.ExecuteScalarAsync<int>(
             "SELECT COUNT(*) FROM dbo.sdt_ticket_usage_log WHERE attendance_sn=@Attendance", new { next.Attendance }));
     }
+
+    [Fact]
+    public async Task List_04_02_ShouldFindDebtorBeforeAdmission()
+    {
+        await using var f = new Fixture();
+        await f.InitializeAdmission("M_PASS");
+        var b = await f.Tickets.SeedPass(f.Student, await f.Tickets.AddPlan(), paymentState: PaymentState.UnPaid);
+        await using var host = new StudentQueryScenario(f.Tickets.Clock);
+        using var client = host.Client(await f.Tickets.Operator());
+        var row = (await client.StudentsPage(f.Tickets.Marker)).OnlyStudent(f.Student);
+        Assert.Equal(f.Pass.Id, row.Field("currentPassId").GetString());
+        Assert.Equal("Paid", row.Field("paymentState").GetString());
+        var request = await Enter(f);
+        await AssertEntryTicket(f, request, f.Pass.Id);
+        Assert.Equal(f.Pass.Id, await AttendancePass(f));
+        Assert.Equal("UnActive", (await f.Tickets.Pass(b.Sn)).Status);
+        await AssertUnpaid(f, b);
+        using var db = f.Tickets.Open();
+        Assert.Equal(0, await db.ExecuteScalarAsync<int>("""
+            SELECT (SELECT COUNT(*) FROM dbo.sdt_ticket_usage_log WHERE pass_id=@Id)
+                 + (SELECT COUNT(*) FROM dbo.sdt_att_record WHERE sdt_att_record_ticket_id=@Id)
+                 + (SELECT COUNT(*) FROM dbo.sdt_ticket_credit_reservation WHERE pass_sn=@Sn)
+            """, new { b.Id, b.Sn }));
+    }
 }

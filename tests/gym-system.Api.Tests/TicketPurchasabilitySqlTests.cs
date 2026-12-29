@@ -242,6 +242,14 @@ public sealed class TicketPurchasabilitySqlTests
         using var scope = f.Provider.CreateScope();
         var controller = new gym_system.Api.Controllers.StudentTicketPassesController(
             scope.ServiceProvider.GetRequiredService<gym_system.Application.TicketsUseCase.Queries.GetStudentTicketPassesHandler>());
+        controller.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+        {
+            HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+            {
+                User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                    [new System.Security.Claims.Claim("sub", actor)], "Test"))
+            }
+        };
         async Task<IReadOnlyList<gym_system.Api.Contracts.TicketPasses.StudentTicketPassDto>> Read()
         {
             var response = await controller.GetAsync(user, default);
@@ -259,6 +267,7 @@ public sealed class TicketPurchasabilitySqlTests
         // Advance until another renewal is Active; being unused must not permit cancellation.
         var replacement = await f.SeedPass(user, code, source: source.Sn);
         f.Clock.Value = f.Clock.Value.AddDays(20);
+        Assert.Equal(replacement.Id, (await Reconcile(f, user))!.TicketId);
         Assert.False(Assert.Single(await Read(), p => p.PassId == replacement.Id).CanCancel);
         Assert.Equal("Active", (await f.Pass(replacement.Sn)).Status);
         await Assert.ThrowsAsync<InvalidOperationException>(() => scope.ServiceProvider.GetRequiredService<CancelQueuedRenewalHandler>().Handle(replacement.Id, actor));

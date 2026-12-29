@@ -10,16 +10,18 @@ namespace gym_system.Api.Controllers;
 
 [ApiController]
 [Route("api/v1/students")]
-[Authorize(Roles = "Admin")]
 public sealed class StudentsController(GetStudentMemberListHandler list, UpdateStudentHandler update) : ControllerBase
 {
+    [Authorize]
     [HttpGet]
     public async Task<IActionResult> Get([FromQuery] GetStudentMemberListQuery query, CancellationToken ct)
     {
-        try { return Ok(await list.Handle(query, ct)); }
+        try { return Ok(await list.Handle(query, User.FindFirst("sub")?.Value, ct)); }
+        catch (gym_system.Application.Common.ForbiddenException) { return Forbid(); }
         catch (ArgumentException ex) { return BadRequest(Error("INVALID_STUDENT_QUERY", ex.Message)); }
     }
 
+    [Authorize(Roles = "Admin")]
     [HttpPatch("{studentId}")]
     public async Task<IActionResult> Update(string studentId, [FromBody] UpdateStudentRequest request, CancellationToken ct)
     {
