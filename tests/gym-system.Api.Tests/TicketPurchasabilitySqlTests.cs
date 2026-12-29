@@ -279,7 +279,7 @@ public sealed class TicketPurchasabilitySqlTests
         Assert.Equal("RENEWAL_RETRY_EXPIRED", (await service.EvaluateAsync(user, "MONTHLY", new DateTime(2026, 9, 7), false, default)).FailureCode);
     }
 
-    [SqlServerFact] // Hidden blocks purchase/payment; paused family adds neither eligibility nor discount.
+    [SqlServerFact] // Hidden blocks new purchases; paused family adds neither eligibility nor discount.
     public async Task Purchase_02_02_ShouldKeepOriginalPass_WhenHiddenAndFamilyOperationsFail()
     {
         await using var f = new TicketSqlFixture();
@@ -302,13 +302,12 @@ public sealed class TicketPurchasabilitySqlTests
         await f.AddRule(code, "HIDDEN");
         await Assert.ThrowsAsync<KeyNotFoundException>(() => f.Transaction(sp =>
             sp.GetRequiredService<TicketPurchaseService>().PurchaseAsync(Request(PaymentState.Paid))));
-        using var scope = f.Provider.CreateScope();
-        await Assert.ThrowsAsync<KeyNotFoundException>(() => scope.ServiceProvider
-            .GetRequiredService<gym_system.Application.OrdersUseCase.Commands.PayOrder.PayOrderHandler>().Handle(new()
-            { OrderId = unpaid.OrderId, PaymentMethod = "Cash", OperatorId = f.Marker }));
-        using var c = f.Open();
-        Assert.Equal("UnPaid", await c.QuerySingleAsync<string>("SELECT orders_overall_payment_state FROM dbo.orders WHERE orders_id=@OrderId", unpaid));
         Assert.Equal(original, Assert.Single(await f.Issuance(user)));
+        f.Clock.Value = f.Clock.Now().AddHours(1);
+        await f.CollectOriginal(user, unpaid.OrderId);
+        var paid = Assert.Single(await f.Issuance(user));
+        Assert.Equal(original.PassId, paid.PassId);
+        Assert.Equal("Paid", paid.CurrentPayment);
     }
 
     [SqlServerFact] // S08: full cancellation -> SINGLE -> paid replacement workflow.

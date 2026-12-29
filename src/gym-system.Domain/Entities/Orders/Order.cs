@@ -65,6 +65,16 @@ namespace gym_system.Domain.Entities.Orders
             _items.Add(item);
         }
 
+        public string? UpdatedBy { get; private set; }
+        public DateTime? UpdatedAt { get; private set; }
+
+        public void MarkPaid(DateTime paidAt, string operatorId)
+        {
+            MarkPaid();
+            UpdatedBy = operatorId;
+            UpdatedAt = paidAt;
+        }
+
         public void MarkPaid()
         {
             if (PaymentState != OrderOverallPaymentState.UnPaid)

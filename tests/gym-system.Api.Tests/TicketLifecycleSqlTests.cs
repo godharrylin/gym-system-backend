@@ -261,8 +261,40 @@ public sealed class TicketLifecycleSqlTests
         CheckRenewal(true, 25, day, seconds, day, state);
 
     // Day numbers continue into January (32 = Jan 1). The SQL values are already Taiwan local time.
+    [Fact]
+    public Task Payment_03_03_ShouldKeepJanuaryFirstAfterCollection() =>
+        CheckRenewal(false, 31, 20, 86399, 32, PaymentState.UnPaid, true);
+
+    [Fact]
+    public Task Payment_03_04_ShouldKeepGraceDateAfterCollection() =>
+        CheckRenewal(false, 31, 34, 0, 34, PaymentState.UnPaid, true);
+
+    [Fact]
+    public Task Payment_03_08_ShouldKeepOrderDateAfterCollection() =>
+        CheckRenewal(true, 25, 27, 0, 27, PaymentState.UnPaid, true);
+
+    [Fact]
+    public async Task Payment_03_01_ShouldPreserveQueueBeforeNextReconcile()
+    {
+        await using var f = new TicketSqlFixture();
+        var user = await f.AddStudent();
+        var plan = await f.AddPlan(type: "PACK");
+        var later = Dec.AddDays(9).AddHours(12);
+        var c = await f.SeedPass(user, plan, orderCreatedAt: later);
+        var d = await f.SeedPass(user, plan, orderCreatedAt: later);
+        var b = await f.SeedPass(user, plan, orderCreatedAt: later.AddSeconds(-1), paymentState: PaymentState.UnPaid);
+        f.Clock.Value = Dec.AddDays(29);
+        await f.CollectOriginal(user, await f.OrderId(b));
+        foreach (var pass in new[] { b, c, d })
+        {
+            Assert.Equal(pass.Id, (await Reconcile(f, user))?.TicketId);
+            await CheckCurrent(f, user, pass.Id, "Paid");
+            if (pass != d) await Exhaust(f, pass);
+        }
+    }
+
     private static async Task CheckRenewal(bool depleted, int endDay, int orderDay, int seconds,
-        int startDay, PaymentState state)
+        int startDay, PaymentState state, bool useHandler = false)
     {
         await using var f = new TicketSqlFixture();
         var user = await f.AddStudent();
@@ -289,7 +321,16 @@ public sealed class TicketLifecycleSqlTests
         if (state == PaymentState.UnPaid)
         {
             Assert.Null(first.PaidAt);
-            await f.Collect(child, f.Clock.Now());
+            if (useHandler)
+            {
+                await f.CollectOriginal(user, await f.OrderId(child));
+                await CheckCurrent(f, user, child.Id, "Paid");
+                var immediate = await f.Pass(child.Sn);
+                Assert.Equal(7, immediate.Remaining);
+                Assert.Equal(expected, immediate.Start);
+                Assert.Equal(source.Sn, immediate.Source);
+            }
+            else await f.Collect(child, f.Clock.Now());
         }
         for (var i = 0; i < 3; i++)
         {

@@ -306,10 +306,16 @@ public sealed class TicketPurchaseIssuanceSqlTests
             return result;
         }
 
-        public Task<UnpaidTicketOrder?> FindUnpaidTicketOrderAsync(string id, bool acquireLock, CancellationToken ct) =>
-            inner.FindUnpaidTicketOrderAsync(id, acquireLock, ct);
-        public Task MarkPaidAsync(int order, int item, DateTime at, string method, string op, CancellationToken ct) =>
-            inner.MarkPaidAsync(order, item, at, method, op, ct);
+        public Task<OrderBuyer?> FindBuyerAsync(string orderId, CancellationToken ct) =>
+            inner.FindBuyerAsync(orderId, ct);
+        public Task<OrderHeader?> LockOrderAsync(string orderId, CancellationToken ct) =>
+            inner.LockOrderAsync(orderId, ct);
+        public Task<IReadOnlyList<OrderLine>> LockItemsAsync(int orderSn, CancellationToken ct) =>
+            inner.LockItemsAsync(orderSn, ct);
+        public Task<IReadOnlyList<OrderPass>> ReadPassesAsync(int orderSn, CancellationToken ct) =>
+            inner.ReadPassesAsync(orderSn, ct);
+        public Task MarkPaidAsync(LockedOrder order, DateTime paidAt, string operatorId, CancellationToken ct) =>
+            inner.MarkPaidAsync(order, paidAt, operatorId, ct);
     }
 
     private sealed class Passes(ITicketPassRepository inner, IServiceProvider sp,

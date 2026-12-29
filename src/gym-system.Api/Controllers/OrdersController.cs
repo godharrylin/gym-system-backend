@@ -1,3 +1,5 @@
+using gym_system.Application.Common;
+using Microsoft.AspNetCore.Authorization;
 using gym_system.Api.Contracts.Orders;
 using gym_system.Application.OrdersUseCase.Commands.CreateOrder;
 using gym_system.Application.OrdersUseCase.Commands.PayOrder;
@@ -20,6 +22,7 @@ namespace gym_system.Api.Controllers
             _payHandler = payHandler;
         }
 
+        [Authorize]
         [HttpPost("{orderId}/pay")]
         public async Task<IActionResult> PayAsync(
             [FromRoute] string orderId,
@@ -33,22 +36,14 @@ namespace gym_system.Api.Controllers
                     {
                         OrderId = orderId,
                         PaymentMethod = request.PaymentMethod,
-                        OperatorId = "ADMIN_PLACEHOLDER"
+                        OperatorId = User.FindFirst("sub")?.Value ?? string.Empty
                     },
                     ct);
                 return NoContent();
             }
-            catch (KeyNotFoundException ex)
+            catch (ForbiddenException ex)
             {
-                return NotFound(new { code = "TICKET_PLAN_NOT_AVAILABLE", message = ex.Message });
-            }
-            catch (RenewalSourceAlreadyUsedException ex)
-            {
-                return Conflict(new { code = "RENEWAL_SOURCE_ALREADY_USED", message = ex.Message });
-            }
-            catch (TicketPurchaseRejectedException ex)
-            {
-                return Conflict(new { code = ex.Code, message = ex.Message });
+                return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
             }
             catch (InvalidOperationException ex)
             {

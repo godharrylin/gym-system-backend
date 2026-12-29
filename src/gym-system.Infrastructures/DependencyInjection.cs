@@ -30,6 +30,8 @@ namespace gym_system.Infrastructures
             services.AddCommonInfrastructure();
 
             services.AddSingleton<InMemoryStore>();
+            services.AddScoped<MemoryTransaction>();
+            services.AddScoped<IUnitOfWork, MemoryUnitOfWork>();
             services.AddScoped<IUserRepository, InMemoryUserRepository>();
             services.AddScoped<IUserRoleRepository, InMemoryUserRoleRepository>();
             services.AddScoped<IStudentProfileRepository, InMemoryStudentProfileRepository>();
@@ -100,7 +102,6 @@ namespace gym_system.Infrastructures
         private static IServiceCollection AddCommonInfrastructure(this IServiceCollection services)
         {
             services.AddScoped<ICurrentTicketService, CurrentTicketService>();
-            services.AddScoped<IUnitOfWork, NoopUnitOfWork>();
             services.AddScoped<IClock, TaipeiClock>();
             services.AddScoped<IUserRepository, SqlUserRepository>();
             services.AddScoped<IUserRoleRepository, SqlUserRoleRepository>();
@@ -121,6 +122,7 @@ namespace gym_system.Infrastructures
 
     internal sealed class InMemoryStore
     {
+        public System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> OwnerLocks { get; } = new();
         public List<StudentProfile> Profiles { get; } = [];
         public List<User> Users { get; } = [];
         public List<UserRole> UserRoles { get; } = [];
@@ -296,8 +298,11 @@ namespace gym_system.Infrastructures
     {
         private readonly InMemoryStore _store;
 
-        public InMemoryStudentProfileRepository(InMemoryStore store)
+        private readonly MemoryTransaction _transaction;
+
+        public InMemoryStudentProfileRepository(InMemoryStore store, MemoryTransaction transaction)
         {
+            _transaction = transaction;
             _store = store;
         }
 
@@ -316,6 +321,8 @@ namespace gym_system.Infrastructures
         public Task<StudentProfile?> FindByUserIdAsync(string userId, CancellationToken ct)
         {
             var profile = _store.Profiles.FirstOrDefault(x => x.UserId == userId);
+            if (_transaction.PendingProfile is { } pending && pending.UserId == userId)
+                return Task.FromResult<StudentProfile?>(pending);
             return Task.FromResult(profile);
         }
 
@@ -375,8 +382,11 @@ namespace gym_system.Infrastructures
     {
         private readonly InMemoryStore _store;
 
-        public InMemoryOrderRepository(InMemoryStore store)
+        private readonly MemoryTransaction _transaction;
+
+        public InMemoryOrderRepository(InMemoryStore store, MemoryTransaction transaction)
         {
+            _transaction = transaction;
             _store = store;
         }
 
@@ -397,70 +407,70 @@ namespace gym_system.Infrastructures
             });
         }
 
-        public Task<UnpaidTicketOrder?> FindUnpaidTicketOrderAsync(
-            string orderId,
-            bool acquireLock,
-            CancellationToken ct)
+        private int FindIndex(string orderId) =>
+            _store.Orders.FindIndex(o => o.Id.Equals(orderId, StringComparison.OrdinalIgnoreCase));
+
+        public Task<OrderBuyer?> FindBuyerAsync(string orderId, CancellationToken ct)
         {
-            var orderIndex = _store.Orders.FindIndex(x =>
-                x.Id.Equals(orderId, StringComparison.OrdinalIgnoreCase));
-            if (orderIndex < 0)
-            {
-                return Task.FromResult<UnpaidTicketOrder?>(null);
-            }
-
-            var order = _store.Orders[orderIndex];
-            var items = order.Items
-                .Where(x => x.Type == OrderItemType.Ticket
-                    && x.PaymentState == OrderItemPaymentState.UnPaid)
-                .ToList();
-            if (order.PaymentState != OrderOverallPaymentState.UnPaid || items.Count == 0)
-            {
-                return Task.FromResult<UnpaidTicketOrder?>(null);
-            }
-
-            if (items.Count != 1)
-            {
-                throw new InvalidOperationException("目前只支援單一票券明細的未付款訂單");
-            }
-
-            var item = items[0];
-            return Task.FromResult<UnpaidTicketOrder?>(new UnpaidTicketOrder
-            {
-                OrderSn = orderIndex + 1,
-                OrderId = order.Id,
-                BuyerId = order.BuyerId,
-                OrderItemSn = order.Items.ToList().IndexOf(item) + 1,
-                OrderItemId = item.Id,
-                TicketPlanKindCode = item.RefId,
-                Quantity = item.Quantity,
-                UnitPrice = item.UnitPrice,
-                TotalAmount = item.TotalAmount,
-                ActualAmount = item.ActualAmount
-            });
+            var index = FindIndex(orderId);
+            return Task.FromResult(index < 0 ? null : new OrderBuyer(_store.Orders[index].BuyerId));
         }
 
-        public Task MarkPaidAsync(
-            int orderSn,
-            int orderItemSn,
-            DateTime paidAt,
-            string paymentMethod,
-            string operatorId,
-            CancellationToken ct)
+        public Task<OrderHeader?> LockOrderAsync(string orderId, CancellationToken ct)
         {
-            if (orderSn <= 0 || orderSn > _store.Orders.Count)
-            {
-                throw new InvalidOperationException("訂單不存在");
-            }
+            var index = FindIndex(orderId);
+            if (index < 0) return Task.FromResult<OrderHeader?>(null);
+            var o = _store.Orders[index];
+            return Task.FromResult<OrderHeader?>(new(index + 1, o.Id, o.BuyerId, o.PaymentState.ToString(), o.ActualAmount));
+        }
 
+        public Task<IReadOnlyList<OrderLine>> LockItemsAsync(int orderSn, CancellationToken ct)
+        {
             var order = _store.Orders[orderSn - 1];
-            if (orderItemSn <= 0 || orderItemSn > order.Items.Count)
+            return Task.FromResult<IReadOnlyList<OrderLine>>(order.Items.Select((i, index) =>
+                new OrderLine(i.OrderId == order.Id ? orderSn : 0, index + 1, i.Type.ToString(),
+                    i.PaymentState.ToString(), i.PaidAt, i.Quantity, i.UnitPrice, i.TotalAmount, i.ActualAmount)).ToList());
+        }
+
+        public Task<IReadOnlyList<OrderPass>> ReadPassesAsync(int orderSn, CancellationToken ct)
+        {
+            var order = _store.Orders[orderSn - 1];
+            var keys = order.Items.Select((item, index) => (item.Id, Sn: index + 1)).ToDictionary(x => x.Id, x => x.Sn);
+            return Task.FromResult<IReadOnlyList<OrderPass>>(_store.Passes
+                .Where(p => p.OrderId == order.Id)
+                .Select(p => new OrderPass(orderSn, keys.GetValueOrDefault(p.OrderItemId), p.OwnerId)).ToList());
+        }
+
+        public Task MarkPaidAsync(LockedOrder order, DateTime paidAt, string operatorId, CancellationToken ct)
+        {
+            var target = _store.Orders[order.Header.OrderSn - 1];
+            var profile = _store.Profiles.FirstOrDefault(p => p.UserId == target.BuyerId)
+                ?? throw new InvalidOperationException("學生沒有 Profile");
+            var current = profile.CurrentTicket;
+            if (current != null && _store.Passes.Any(p => p.Id == current.TicketId &&
+                p.OwnerId == target.BuyerId && p.OrderId == target.Id && target.Items.Any(i => i.Id == p.OrderItemId)))
             {
-                throw new InvalidOperationException("訂單明細不存在");
+                var updated = new CurrentTicketSnapshot
+                {
+                    TicketId = current.TicketId, PlanCode = current.PlanCode, TicketStartDate = current.TicketStartDate,
+                    TicketType = current.TicketType, TicketValidState = current.TicketValidState,
+                    TicketRemainCount = current.TicketRemainCount, TicketExpireDate = current.TicketExpireDate,
+                    UpdatedAt = current.UpdatedAt, TicketPaymentState = "Paid"
+                };
+                _transaction.PendingProfile = StudentProfile.Rehydrate(profile.UserId, profile.LastVisitAt, updated);
             }
 
-            order.Items[orderItemSn - 1].MarkPaid(paidAt);
-            order.MarkPaid();
+            // Publish only after the commit hook succeeds, while the owner lock is still held.
+            _transaction.Publish = () =>
+            {
+                if (target.PaymentState != OrderOverallPaymentState.UnPaid || target.Items.Count != order.Items.Count ||
+                    target.Items.Any(i => i.PaymentState != OrderItemPaymentState.UnPaid || i.PaidAt != null))
+                    throw new InvalidOperationException("訂單或明細付款狀態已變更");
+                target.MarkPaid(paidAt, operatorId);
+                foreach (var item in target.Items) item.MarkPaid(paidAt, operatorId);
+                if (_transaction.PendingProfile?.CurrentTicket is { } snapshot)
+                    profile.UpdateCurrentTicket(snapshot);
+            };
             return Task.CompletedTask;
         }
     }
@@ -469,8 +479,11 @@ namespace gym_system.Infrastructures
     {
         private readonly InMemoryStore _store;
 
-        public InMemoryTicketPassRepository(InMemoryStore store)
+        private readonly MemoryTransaction _transaction;
+
+        public InMemoryTicketPassRepository(InMemoryStore store, MemoryTransaction transaction)
         {
+            _transaction = transaction;
             _store = store;
         }
 
@@ -541,7 +554,7 @@ namespace gym_system.Infrastructures
         }
 
         public Task LockOwnerAsync(string ownerId, CancellationToken ct) =>
-            Task.CompletedTask;
+            _transaction.LockOwnerAsync(ownerId, ct);
 
         public Task<CancelledTicketPassResult?> CancelQueuedRenewalAsync(
             string passId,
@@ -779,11 +792,54 @@ namespace gym_system.Infrastructures
         }
     }
 
-    internal sealed class NoopUnitOfWork : IUnitOfWork
+    internal sealed class MemoryTransaction(InMemoryStore store) : IDisposable
     {
-        public Task BeginAsync(CancellationToken ct) => Task.CompletedTask;
-        public Task CommitAsync(CancellationToken ct) => Task.CompletedTask;
-        public Task RollbackAsync(CancellationToken ct) => Task.CompletedTask;
+        private readonly Dictionary<string, SemaphoreSlim> _held = new();
+        public bool Active { get; set; }
+        public StudentProfile? PendingProfile { get; set; }
+        public Action? Publish { get; set; }
+
+        public async Task LockOwnerAsync(string ownerId, CancellationToken ct)
+        {
+            if (!Active || _held.ContainsKey(ownerId)) return;
+            var gate = store.OwnerLocks.GetOrAdd(ownerId, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ct);
+            _held.Add(ownerId, gate);
+        }
+
+        public void End()
+        {
+            Publish = null;
+            PendingProfile = null;
+            Active = false;
+            foreach (var gate in _held.Values) gate.Release();
+            _held.Clear();
+        }
+
+        public void Dispose() => End();
+    }
+
+    internal sealed class MemoryUnitOfWork(MemoryTransaction transaction) : IUnitOfWork
+    {
+        public Task BeginAsync(CancellationToken ct)
+        {
+            transaction.Active = true;
+            return Task.CompletedTask;
+        }
+
+        public Task CommitAsync(CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            transaction.Publish?.Invoke();
+            transaction.End();
+            return Task.CompletedTask;
+        }
+
+        public Task RollbackAsync(CancellationToken ct)
+        {
+            transaction.End();
+            return Task.CompletedTask;
+        }
     }
 
     internal sealed class TaipeiClock : IClock

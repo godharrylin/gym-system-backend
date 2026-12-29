@@ -4,6 +4,6 @@ namespace gym_system.Application.OrdersUseCase.Commands.PayOrder
     {
         public string OrderId { get; init; } = string.Empty;
         public string PaymentMethod { get; init; } = "Cash";
-        public string OperatorId { get; init; } = "ADMIN_PLACEHOLDER";
+        public string OperatorId { get; init; } = string.Empty;
     }
 }

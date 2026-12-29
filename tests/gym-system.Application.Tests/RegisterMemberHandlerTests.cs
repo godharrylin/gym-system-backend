@@ -681,18 +681,16 @@ namespace gym_system.Application.Tests
                 });
             }
 
-            public Task<UnpaidTicketOrder?> FindUnpaidTicketOrderAsync(
-                string orderId,
-                bool acquireLock,
-                CancellationToken ct) => throw new NotSupportedException();
-
-            public Task MarkPaidAsync(
-                int orderSn,
-                int orderItemSn,
-                DateTime paidAt,
-                string paymentMethod,
-                string operatorId,
-                CancellationToken ct) => throw new NotSupportedException();
+            public Task<OrderBuyer?> FindBuyerAsync(string orderId, CancellationToken ct) =>
+                throw new NotSupportedException();
+            public Task<OrderHeader?> LockOrderAsync(string orderId, CancellationToken ct) =>
+                throw new NotSupportedException();
+            public Task<IReadOnlyList<OrderLine>> LockItemsAsync(int orderSn, CancellationToken ct) =>
+                throw new NotSupportedException();
+            public Task<IReadOnlyList<OrderPass>> ReadPassesAsync(int orderSn, CancellationToken ct) =>
+                throw new NotSupportedException();
+            public Task MarkPaidAsync(LockedOrder order, DateTime paidAt, string operatorId, CancellationToken ct) =>
+                throw new NotSupportedException();
         }
 
         private sealed class FakeTicketPassRepository : ITicketPassRepository

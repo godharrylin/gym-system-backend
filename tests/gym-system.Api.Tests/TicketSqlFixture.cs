@@ -47,6 +47,8 @@ internal sealed class TicketSqlFixture : IAsyncDisposable
         services.AddScoped<TicketPurchaseService>();
         services.AddScoped<UnpaidTicketOrderPaymentService>();
         services.AddScoped<PayOrderHandler>();
+        services.AddScoped<gym_system.Application.Common.Authorization.IUserPermissionService,
+            gym_system.Application.Common.Authorization.UserPermissionService>();
         services.AddScoped<RegisterMemberHandler>();
         services.AddScoped<CancelQueuedRenewalHandler>();
         services.AddScoped<GetStudentTicketPassesHandler>();

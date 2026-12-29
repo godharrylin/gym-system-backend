@@ -47,7 +47,7 @@ namespace gym_system.Domain.Entities.Orders
         public OrderItemType Type { get; }
         public string RefId { get; }
         public string Name { get; }
-        public OrderItemPaymentMethod PaymentMethod { get; }
+        public OrderItemPaymentMethod PaymentMethod { get; private set; }
         public decimal UnitPrice { get; }
         public decimal TotalAmount { get; }
         public decimal ActualAmount { get; }
@@ -98,6 +98,17 @@ namespace gym_system.Domain.Entities.Orders
                 paymentMethod,
                 paymentState,
                 buyAt);
+        }
+
+        public string? UpdatedBy { get; private set; }
+        public DateTime? UpdatedAt { get; private set; }
+
+        public void MarkPaid(DateTime paidAt, string operatorId)
+        {
+            MarkPaid(paidAt);
+            PaymentMethod = OrderItemPaymentMethod.Cash;
+            UpdatedBy = operatorId;
+            UpdatedAt = paidAt;
         }
 
         public void MarkPaid(DateTime paidAt)

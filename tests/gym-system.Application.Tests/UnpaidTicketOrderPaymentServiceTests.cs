@@ -1,3 +1,4 @@
+using gym_system.Application.Common.Authorization;
 using gym_system.Application.OrdersUseCase.Services;
 using gym_system.Application.TicketsUseCase.Services;
 using gym_system.Application.TicketPlansUseCase.Queries;
@@ -17,53 +18,69 @@ public sealed class UnpaidTicketOrderPaymentServiceTests
     private static readonly DateTime PaidAt = new(2026, 9, 3, 14, 30, 0);
 
     [Fact]
-    public async Task PayAsync_ShouldUseActualPaidAtToCreateAndActivatePass()
+    public async Task Payment_05_14_ShouldPreserveOriginalPassWithoutReconcile()
     {
-        var fixture = new Fixture();
-
-        await fixture.Service.PayAsync("ORD-1", "Cash", "ADMIN-1");
-
-        Assert.Equal(PaidAt, fixture.OrderRepository.MarkedPaidAt);
-        var pass = Assert.Single(fixture.PassRepository.Passes);
-        Assert.Equal(PaidAt, pass.PaidAt);
-        Assert.Equal(TicketValidStatus.Active, pass.ValidStatus);
-        Assert.Equal(new DateOnly(2026, 9, 3), pass.ValidStartDate);
-        Assert.Equal(new DateOnly(2026, 10, 2), pass.ValidEndDate);
-        Assert.NotNull(fixture.ProfileRepository.Profile.CurrentTicket);
+        var f = new Fixture();
+        var original = Assert.Single(f.PassRepository.Passes);
+        await f.Service.PayAsync("ORD-1", "Cash", "ADMIN-1");
+        Assert.Equal(PaidAt, f.OrderRepository.MarkedPaidAt);
+        Assert.Same(original, Assert.Single(f.PassRepository.Passes));
+        Assert.Equal(0, f.PassRepository.ReconcileCalls);
+        Assert.Equal("Paid", f.ProfileRepository.Profile.CurrentTicket?.TicketPaymentState);
     }
 
     [Fact]
-    public async Task PayAsync_ShouldRejectWhenCurrentPriceDiffersFromOrderSnapshot()
-    {
-        var fixture = new Fixture(planPrice: 2000m);
-
-        var error = await Assert.ThrowsAsync<TicketPurchaseRejectedException>(() =>
-            fixture.Service.PayAsync("ORD-1", "Cash", "ADMIN-1"));
-
-        Assert.Equal("TICKET_PLAN_PRICE_CHANGED", error.Code);
-        Assert.Contains("價格已變更", error.Message);
-        Assert.Null(fixture.OrderRepository.MarkedPaidAt);
-        Assert.Empty(fixture.PassRepository.Passes);
-    }
+    public async Task Payment_05_03_ShouldCollectOriginalAmountAfterPriceIncrease()
+        => await Collect(new Fixture(planPrice: 2100m));
 
     [Fact]
-    public async Task PayAsync_ShouldRevalidateEligibilityBeforeMarkingOrderPaid()
+    public async Task Payment_05_06_ShouldCollectAfterEligibilityLapses()
+        => await Collect(new Fixture(canPurchase: false));
+
+    [Fact]
+    public async Task Payment_05_05_ShouldCollectDelistedPlanWithoutReplacingAnotherSnapshot()
+        => await Collect(new Fixture(delisted: true));
+
+    [Theory]
+    [InlineData(30, false)]
+    [InlineData(2, true)]
+    public async Task Payment_05_06_ShouldKeepDiscountAfterNewOnlyExpires(int days, bool used)
+        => await Collect(new Fixture(newOnlyAtPayment: true, assignedAt: PaidAt.AddDays(-days),
+            hasPass: used, amount: used ? 1700m : 1960m));
+
+    [Fact]
+    public void Payment_05_14_ShouldNeverCallLifecycleService()
     {
-        var fixture = new Fixture(canPurchase: false);
+        Assert.DoesNotContain(typeof(UnpaidTicketOrderPaymentService).GetConstructors()
+            .SelectMany(c => c.GetParameters()), p => p.ParameterType == typeof(ICurrentTicketService));
+    }
 
-        var error = await Assert.ThrowsAsync<TicketPurchaseRejectedException>(() =>
-            fixture.Service.PayAsync("ORD-1", "Cash", "ADMIN-1"));
+    private static async Task Collect(Fixture f)
+    {
+        await f.AssertChangedPurchaseConditionsAsync();
+        var before = Assert.Single(f.PassRepository.Passes);
+        var profile = f.ProfileRepository.Profile;
+        profile.UpdateCurrentTicket(new CurrentTicketSnapshot { TicketId = "OTHER", TicketPaymentState = "UnPaid" });
+        await f.Service.PayAsync("ORD-1", "Cash", "ADMIN-1");
+        Assert.Equal(PaidAt, f.OrderRepository.MarkedPaidAt);
+        Assert.Equal(0, f.PassRepository.ReconcileCalls);
+        Assert.Same(before, Assert.Single(f.PassRepository.Passes));
+        Assert.Equal("OTHER", profile.CurrentTicket?.TicketId);
+        Assert.Equal("UnPaid", profile.CurrentTicket?.TicketPaymentState);
+    }
 
-        Assert.Equal("TICKET_PLAN_NOT_AVAILABLE", error.Code);
-        Assert.Contains("資格已失效", error.Message);
-        Assert.Null(fixture.OrderRepository.MarkedPaidAt);
-        Assert.Empty(fixture.PassRepository.Passes);
+    private sealed class FakeWork : IUnitOfWork
+    {
+        public Task BeginAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task CommitAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task RollbackAsync(CancellationToken ct) => Task.CompletedTask;
     }
 
     private sealed class Fixture
     {
         public Fixture(decimal planPrice = 1960m, bool canPurchase = true,
-            bool newOnlyAtPayment = false, DateTime? assignedAt = null, bool hasPass = false)
+            bool newOnlyAtPayment = false, DateTime? assignedAt = null, bool hasPass = false,
+            bool delisted = false, decimal amount = 1960m)
         {
             var plan = new TicketPlanKind
             {
@@ -75,26 +92,38 @@ public sealed class UnpaidTicketOrderPaymentServiceTests
                 DefaultExpireDays = 30,
                 IsActive = true
             };
-            OrderRepository = new FakeOrderRepository();
             PassRepository = new FakeTicketPassRepository();
             ProfileRepository = new FakeStudentProfileRepository();
+            OrderRepository = new FakeOrderRepository(amount, PassRepository, ProfileRepository.Profile);
+            var pass = TicketPass.IssueQueued("ORIGINAL", "U1", "ORD-1", "ITEM-1",
+                plan, PaymentState.UnPaid, PaidAt.AddDays(-2));
+            pass.Activate(DateOnly.FromDateTime(PaidAt.AddDays(-2)));
+            PassRepository.Passes.Add(pass);
+            ProfileRepository.Profile.UpdateCurrentTicket(pass.ToSnapshot(PaidAt.AddDays(-2)));
             var roles = new FakeUserRoleRepository(assignedAt ?? PaidAt.AddMonths(-1));
-            ITicketPlanEligibilityService eligibility = newOnlyAtPayment
+            _plans = new FakeTicketPlanRepository(delisted ? null : plan);
+            _catalog = new FakeTicketPlanCatalogQueryService(plan, newOnlyAtPayment);
+            _eligibility = newOnlyAtPayment
                 ? new TicketPlanEligibilityService(ProfileRepository, roles, new FakeClock(),
                     [new NewOnlyTicketPlanEligibilityRule(new FakePurchaseHistory(hasPass))])
                 : new FakeEligibilityService(canPurchase);
-            Service = new UnpaidTicketOrderPaymentService(
-                new FakeUserRepository(),
-                roles,
-                ProfileRepository,
-                new FakeTicketPlanRepository(plan),
-                new FakeTicketPlanCatalogQueryService(plan, newOnlyAtPayment),
-                eligibility,
-                new RenewalTicketPassEligibilityService(PassRepository),
-                OrderRepository,
-                PassRepository,
-                new FakeClock(),
-                new CurrentTicketService(PassRepository, ProfileRepository));
+            Service = new UnpaidTicketOrderPaymentService(new FakeUserRepository(),
+                new UserPermissionService(roles), OrderRepository, PassRepository, new FakeWork(), new FakeClock());
+        }
+
+        private readonly FakeTicketPlanRepository _plans;
+        private readonly FakeTicketPlanCatalogQueryService _catalog;
+        private readonly ITicketPlanEligibilityService _eligibility;
+
+        // The fixture checks today's purchase conditions independently of collection.
+        public async Task AssertChangedPurchaseConditionsAsync()
+        {
+            var plan = Assert.Single(await _catalog.GetActiveTicketPlansAsync(default));
+            var active = await _plans.GetActiveByIdAsync(plan.Id, default);
+            var context = await _eligibility.GetEligibilityContextAsync("U1", default);
+            Assert.NotNull(context);
+            var eligible = await _eligibility.CanPurchaseAsync(context, plan, default);
+            Assert.True(active is null || plan.Price > 1960m || !eligible);
         }
 
         public UnpaidTicketOrderPaymentService Service { get; }
@@ -103,36 +132,32 @@ public sealed class UnpaidTicketOrderPaymentServiceTests
         public FakeStudentProfileRepository ProfileRepository { get; }
     }
 
-    private sealed class FakeOrderRepository : IOrderRepository
+    private sealed class FakeOrderRepository(decimal amount, FakeTicketPassRepository passes, StudentProfile profile)
+        : IOrderRepository
     {
         public DateTime? MarkedPaidAt { get; private set; }
 
-        public Task<UnpaidTicketOrder?> FindUnpaidTicketOrderAsync(
-            string orderId,
-            bool acquireLock,
-            CancellationToken ct) => Task.FromResult<UnpaidTicketOrder?>(new UnpaidTicketOrder
-            {
-                OrderSn = 1,
-                OrderId = "ORD-1",
-                BuyerId = "U1",
-                OrderItemSn = 2,
-                OrderItemId = "ITEM-1",
-                TicketPlanKindCode = "MONTHLY",
-                Quantity = 1,
-                UnitPrice = 1960m,
-                TotalAmount = 1960m,
-                ActualAmount = 1960m
-            });
+        public Task<OrderBuyer?> FindBuyerAsync(string orderId, CancellationToken ct) =>
+            Task.FromResult<OrderBuyer?>(new("U1"));
 
-        public Task MarkPaidAsync(
-            int orderSn,
-            int orderItemSn,
-            DateTime paidAt,
-            string paymentMethod,
-            string operatorId,
-            CancellationToken ct)
+        public Task<OrderHeader?> LockOrderAsync(string orderId, CancellationToken ct) =>
+            Task.FromResult<OrderHeader?>(new(1, orderId, "U1", "UnPaid", amount));
+
+        public Task<IReadOnlyList<OrderLine>> LockItemsAsync(int orderSn, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<OrderLine>>([new(orderSn, 2, "Ticket", "UnPaid", null, 1, 1960m, 1960m, amount)]);
+
+        public Task<IReadOnlyList<OrderPass>> ReadPassesAsync(int orderSn, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<OrderPass>>(passes.Passes.Select(p => new OrderPass(orderSn, 2, p.OwnerId)).ToArray());
+
+        public Task MarkPaidAsync(LockedOrder order, DateTime paidAt, string operatorId, CancellationToken ct)
         {
+            Assert.Equal(amount, Assert.Single(order.Items).ActualAmount);
             MarkedPaidAt = paidAt;
+            if (profile.CurrentTicket is { } current && passes.Passes.Any(p => p.Id == current.TicketId))
+                profile.UpdateCurrentTicket(new CurrentTicketSnapshot
+                {
+                    TicketId = current.TicketId, TicketPaymentState = "Paid", UpdatedAt = current.UpdatedAt
+                });
             return Task.CompletedTask;
         }
 
@@ -142,6 +167,7 @@ public sealed class UnpaidTicketOrderPaymentServiceTests
 
     private sealed class FakeTicketPassRepository : ITicketPassRepository
     {
+        public int ReconcileCalls { get; private set; }
         public List<TicketPass> Passes { get; } = [];
 
         public Task<IReadOnlyList<TicketPassPersistenceResult>> AddRangeAsync(
@@ -186,6 +212,7 @@ public sealed class UnpaidTicketOrderPaymentServiceTests
             string operatorId,
             CancellationToken ct)
         {
+            ReconcileCalls++;
             var pass = Assert.Single(Passes);
             pass.Activate(today);
             return Task.FromResult<CurrentTicketSnapshot?>(pass.ToSnapshot(updatedAt));
@@ -218,7 +245,7 @@ public sealed class UnpaidTicketOrderPaymentServiceTests
     private sealed class FakeUserRepository : IUserRepository
     {
         public Task<User?> FindUserByIdAsync(string userId, CancellationToken ct) =>
-            Task.FromResult<User?>(User.Rehydrate("U1", "User", "0900000000", "pwd", true));
+            Task.FromResult<User?>(User.Rehydrate(userId, "User", "0900000000", "pwd", true));
         public Task<IReadOnlyList<string>> GetExistingPhonesAsync(IReadOnlyList<string> phones, CancellationToken ct) => throw new NotSupportedException();
         public Task<string> AddAsync(User user, CancellationToken ct) => throw new NotSupportedException();
         public Task<User?> FindUserByPhoneAsync(string phone, CancellationToken ct) => throw new NotSupportedException();
@@ -229,7 +256,8 @@ public sealed class UnpaidTicketOrderPaymentServiceTests
     private sealed class FakeUserRoleRepository(DateTime assignedAt) : IUserRoleRepository
     {
         public Task<UserRole?> GetUserRoleAsync(string userId, UserRoleCode roleType, CancellationToken ct) =>
-            Task.FromResult<UserRole?>(UserRole.Assign("U1", UserRoleCode.Student, assignedAt, true));
+            Task.FromResult<UserRole?>(userId == "ADMIN-1" && roleType == UserRoleCode.Admin || userId == "U1" && roleType == UserRoleCode.Student
+                ? UserRole.Assign(userId, roleType, assignedAt, true) : null);
         public Task<IReadOnlyList<UserRole>> GetActiveRolesAsync(string userId, CancellationToken ct) => throw new NotSupportedException();
         public Task<bool> AddRoleAsync(UserRole userRole, CancellationToken ct) => throw new NotSupportedException();
         public Task<bool> ReactivateRoleAsync(string userId, UserRoleCode roleType, CancellationToken ct) => throw new NotSupportedException();
@@ -238,8 +266,8 @@ public sealed class UnpaidTicketOrderPaymentServiceTests
 
     private sealed class FakeTicketPlanRepository : ITicketPlanRepository
     {
-        private readonly TicketPlanKind _plan;
-        public FakeTicketPlanRepository(TicketPlanKind plan) => _plan = plan;
+        private readonly TicketPlanKind? _plan;
+        public FakeTicketPlanRepository(TicketPlanKind? plan) => _plan = plan;
         public Task<TicketPlanKind?> GetActiveByIdAsync(string ticketPlanKindId, CancellationToken ct) =>
             Task.FromResult<TicketPlanKind?>(_plan);
     }
@@ -304,42 +332,6 @@ public sealed class UnpaidTicketOrderPaymentServiceTests
     {
         public DateTime Now() => PaidAt;
         public DateOnly Today() => DateOnly.FromDateTime(PaidAt);
-    }
-
-    // E12: an existing unpaid order is evaluated as an existing member using
-    // the current catalog, even when NEW_ONLY was added after order creation.
-    [Fact]
-    public async Task DelayedPayment_ShouldUseExistingMemberRulesAndIssuePassOnlyAfterPayment()
-    {
-        var fixture = new Fixture(newOnlyAtPayment: true, assignedAt: new DateTime(2026, 9, 1));
-        Assert.Empty(fixture.PassRepository.Passes);
-        Assert.Null(fixture.ProfileRepository.Profile.CurrentTicket);
-
-        await fixture.Service.PayAsync("ORD-1", "Cash", "ADMIN-1");
-
-        var pass = Assert.Single(fixture.PassRepository.Passes);
-        Assert.Equal(PaidAt, pass.PaidAt);
-        Assert.Equal(DateOnly.FromDateTime(PaidAt), pass.ValidStartDate);
-        Assert.Equal(TicketValidStatus.Active, pass.ValidStatus);
-    }
-
-    // E13: a valid order does not reserve eligibility until a later payment.
-    [Theory]
-    [InlineData(30, false)]
-    [InlineData(2, true)]
-    public async Task DelayedPayment_ShouldRejectExpiredOrConsumedNewOnlyEligibility(
-        int daysSinceAssignment, bool hasPass)
-    {
-        var fixture = new Fixture(newOnlyAtPayment: true,
-            assignedAt: PaidAt.AddDays(-daysSinceAssignment), hasPass: hasPass);
-
-        var error = await Assert.ThrowsAsync<TicketPurchaseRejectedException>(
-            () => fixture.Service.PayAsync("ORD-1", "Cash", "ADMIN-1"));
-
-        Assert.Equal("TICKET_PLAN_NOT_AVAILABLE", error.Code);
-        Assert.Null(fixture.OrderRepository.MarkedPaidAt);
-        Assert.Empty(fixture.PassRepository.Passes);
-        Assert.Null(fixture.ProfileRepository.Profile.CurrentTicket);
     }
 
     private sealed class FakePurchaseHistory(bool hasPass) : IStudentTicketPurchaseHistoryQueryService

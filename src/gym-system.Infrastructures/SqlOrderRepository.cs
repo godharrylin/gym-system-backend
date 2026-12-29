@@ -38,97 +38,68 @@ namespace gym_system.Infrastructures
             };
         }
 
-        public async Task<UnpaidTicketOrder?> FindUnpaidTicketOrderAsync(
-            string orderId,
-            bool acquireLock,
-            CancellationToken ct)
-        {
-            var lockHint = acquireLock ? " WITH (UPDLOCK, HOLDLOCK)" : string.Empty;
-            var sql = $$"""
-                SELECT
-                    o.orders_sn AS OrderSn,
-                    o.orders_id AS OrderId,
-                    o.orders_buyer_id AS BuyerId,
-                    i.order_items_sn AS OrderItemSn,
-                    i.order_items_id AS OrderItemId,
-                    i.order_items_ref_id AS TicketPlanKindCode,
-                    i.order_items_quantity AS Quantity,
-                    i.order_items_unit_price AS UnitPrice,
-                    i.order_items_total_amount AS TotalAmount,
-                    i.order_items_actual_amount AS ActualAmount
-                FROM dbo.orders AS o{{lockHint}}
-                INNER JOIN dbo.order_items AS i{{lockHint}}
-                    ON i.orders_sn = o.orders_sn
-                WHERE o.orders_id = @orderId
-                  AND o.orders_overall_payment_state = 'UnPaid'
-                  AND i.order_items_payment_state = 'UnPaid'
-                  AND i.order_items_type = 'Ticket';
-                """;
+        public Task<OrderBuyer?> FindBuyerAsync(string orderId, CancellationToken ct) =>
+            _session.Connection.QuerySingleOrDefaultAsync<OrderBuyer>(new CommandDefinition(
+                "SELECT orders_buyer_id AS BuyerId FROM dbo.orders WHERE orders_id = @orderId",
+                new { orderId }, _session.Transaction, cancellationToken: ct));
 
-            var rows = (await _session.Connection.QueryAsync<UnpaidTicketOrder>(
-                new CommandDefinition(
-                    sql,
-                    new { orderId },
-                    transaction: _session.Transaction,
-                    cancellationToken: ct))).AsList();
+        public Task<OrderHeader?> LockOrderAsync(string orderId, CancellationToken ct) =>
+            _session.Connection.QuerySingleOrDefaultAsync<OrderHeader>(new CommandDefinition("""
+                SELECT orders_sn AS OrderSn, orders_id AS OrderId, orders_buyer_id AS BuyerId,
+                       orders_overall_payment_state AS PaymentState, orders_actual_amount AS ActualAmount
+                FROM dbo.orders WITH (UPDLOCK, HOLDLOCK)
+                WHERE orders_id = @orderId
+                """, new { orderId }, _session.Transaction, cancellationToken: ct));
 
-            return rows.Count switch
-            {
-                0 => null,
-                1 => rows[0],
-                _ => throw new InvalidOperationException("目前只支援單一票券明細的未付款訂單")
-            };
-        }
-
-        public async Task MarkPaidAsync(
-            int orderSn,
-            int orderItemSn,
-            DateTime paidAt,
-            string paymentMethod,
-            string operatorId,
-            CancellationToken ct)
-        {
-            const string itemSql = """
-                UPDATE dbo.order_items
-                SET order_items_payment_state = 'Paid',
-                    order_items_paid_at = @paidAt,
-                    order_items_payment_method = @paymentMethod,
-                    order_items_up_pn = @operatorId,
-                    order_items_up_dt = @paidAt
-                WHERE order_items_sn = @orderItemSn
-                  AND orders_sn = @orderSn
-                  AND order_items_payment_state = 'UnPaid'
-                  AND order_items_paid_at IS NULL;
-                """;
-            var itemAffected = await _session.Connection.ExecuteAsync(
-                new CommandDefinition(
-                    itemSql,
-                    new { orderSn, orderItemSn, paidAt, paymentMethod, operatorId },
-                    transaction: _session.Transaction,
-                    cancellationToken: ct));
-            if (itemAffected != 1)
-            {
-                throw new InvalidOperationException("訂單明細付款狀態已變更，請重新整理");
-            }
-
-            const string orderSql = """
-                UPDATE dbo.orders
-                SET orders_overall_payment_state = 'Paid',
-                    orders_up_pn = @operatorId,
-                    orders_up_dt = @paidAt
+        public async Task<IReadOnlyList<OrderLine>> LockItemsAsync(int orderSn, CancellationToken ct) =>
+            (await _session.Connection.QueryAsync<OrderLine>(new CommandDefinition("""
+                SELECT orders_sn AS OrderSn, order_items_sn AS OrderItemSn, order_items_type AS [Type],
+                       order_items_payment_state AS PaymentState, order_items_paid_at AS PaidAt,
+                       order_items_quantity AS Quantity, order_items_unit_price AS UnitPrice,
+                       order_items_total_amount AS TotalAmount, order_items_actual_amount AS ActualAmount
+                FROM dbo.order_items WITH (UPDLOCK, HOLDLOCK)
                 WHERE orders_sn = @orderSn
-                  AND orders_overall_payment_state = 'UnPaid';
-                """;
-            var orderAffected = await _session.Connection.ExecuteAsync(
-                new CommandDefinition(
-                    orderSql,
-                    new { orderSn, paidAt, operatorId },
-                    transaction: _session.Transaction,
-                    cancellationToken: ct));
-            if (orderAffected != 1)
-            {
+                ORDER BY order_items_sn
+                """, new { orderSn }, _session.Transaction, cancellationToken: ct))).AsList();
+
+        public async Task<IReadOnlyList<OrderPass>> ReadPassesAsync(int orderSn, CancellationToken ct) =>
+            (await _session.Connection.QueryAsync<OrderPass>(new CommandDefinition("""
+                SELECT orders_sn AS OrderSn, order_items_sn AS OrderItemSn, owner_id AS OwnerId
+                FROM dbo.sdt_ticket_pass
+                WHERE orders_sn = @orderSn
+                   OR order_items_sn IN (SELECT order_items_sn FROM dbo.order_items WHERE orders_sn = @orderSn)
+                """, new { orderSn }, _session.Transaction, cancellationToken: ct))).AsList();
+
+        public async Task MarkPaidAsync(LockedOrder order, DateTime paidAt, string operatorId, CancellationToken ct)
+        {
+            var args = new { order.Header.OrderSn, order.Header.BuyerId, paidAt, operatorId };
+            var tx = _session.Transaction ?? throw new InvalidOperationException("收款需要交易");
+            var headerCount = await _session.Connection.ExecuteAsync(new CommandDefinition("""
+                UPDATE dbo.orders
+                SET orders_overall_payment_state = 'Paid', orders_up_pn = @operatorId, orders_up_dt = @paidAt
+                WHERE orders_sn = @OrderSn AND orders_buyer_id = @BuyerId AND orders_overall_payment_state = 'UnPaid'
+                """, args, tx, cancellationToken: ct));
+            if (headerCount != 1)
                 throw new InvalidOperationException("訂單付款狀態已變更，請重新整理");
-            }
+
+            var itemCount = await _session.Connection.ExecuteAsync(new CommandDefinition("""
+                UPDATE dbo.order_items
+                SET order_items_payment_state = 'Paid', order_items_paid_at = @paidAt,
+                    order_items_payment_method = 'Cash', order_items_up_pn = @operatorId, order_items_up_dt = @paidAt
+                WHERE orders_sn = @OrderSn AND order_items_payment_state = 'UnPaid' AND order_items_paid_at IS NULL
+                """, args, tx, cancellationToken: ct));
+            if (itemCount != order.Items.Count)
+                throw new InvalidOperationException("訂單明細付款狀態已變更，請重新整理");
+
+            await _session.Connection.ExecuteAsync(new CommandDefinition("""
+                UPDATE s SET sdt_cur_ticket_payment_state = 'Paid'
+                FROM dbo.sdt_profile AS s
+                WHERE s.usr_id = @BuyerId AND EXISTS (
+                    SELECT 1 FROM dbo.sdt_ticket_pass AS p
+                    JOIN dbo.order_items AS i ON i.orders_sn = p.orders_sn AND i.order_items_sn = p.order_items_sn
+                    WHERE p.orders_sn = @OrderSn AND p.owner_id = s.usr_id AND p.pass_id = s.sdt_cur_ticket_id
+                )
+                """, args, tx, cancellationToken: ct));
         }
 
         private async Task<OrderRow> InsertOrderAsync(Order order, CancellationToken ct)

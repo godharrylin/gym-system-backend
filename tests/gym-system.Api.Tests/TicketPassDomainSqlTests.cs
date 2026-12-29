@@ -188,18 +188,31 @@ public sealed class TicketPassDomainSqlTests
             return saved;
         });
 
-    private static Task<UnpaidTicketOrder> FindDebt(TicketSqlFixture f, OrderPersistenceResult order) =>
-        f.Transaction(async sp => await sp.GetRequiredService<IOrderRepository>()
-            .FindUnpaidTicketOrderAsync(order.OrderId, false, default)
-            ?? throw new InvalidOperationException("Missing outstanding order"));
+    private static Task<OrderLine> FindDebt(TicketSqlFixture f, OrderPersistenceResult order) =>
+        f.Transaction(async sp => Assert.Single((await LockDebt(sp, order)).Items));
+
+    private static async Task<LockedOrder> LockDebt(IServiceProvider sp, OrderPersistenceResult order)
+    {
+        var repo = sp.GetRequiredService<IOrderRepository>();
+        var buyer = await repo.FindBuyerAsync(order.OrderId, default);
+        Assert.NotNull(buyer?.BuyerId);
+        await sp.GetRequiredService<ITicketPassRepository>().LockOwnerAsync(buyer.BuyerId, default);
+        var header = await repo.LockOrderAsync(order.OrderId, default);
+        Assert.NotNull(header);
+        Assert.Equal(buyer.BuyerId, header.BuyerId);
+        Assert.Equal("UnPaid", header.PaymentState);
+        var items = await repo.LockItemsAsync(header.OrderSn, default);
+        var item = Assert.Single(items);
+        Assert.Equal("Ticket", item.Type);
+        Assert.Equal("UnPaid", item.PaymentState);
+        return new LockedOrder(header, items);
+    }
 
     private static Task Collect(TicketSqlFixture f, OrderPersistenceResult order, DateTime paid) =>
         f.Transaction(async sp =>
         {
-            var repo = sp.GetRequiredService<IOrderRepository>();
-            var debt = await repo.FindUnpaidTicketOrderAsync(order.OrderId, true, default);
-            Assert.NotNull(debt);
-            await repo.MarkPaidAsync(order.OrderSn, debt.OrderItemSn, paid, "Cash", f.Marker, default);
+            var debt = await LockDebt(sp, order);
+            await sp.GetRequiredService<IOrderRepository>().MarkPaidAsync(debt, paid, f.Marker, default);
             return order.OrderSn;
         });
 
